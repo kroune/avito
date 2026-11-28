@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -242,7 +243,9 @@ func (c *Client) post(ctx context.Context, payload []byte) (Response, error) {
 		Model   string `json:"model"`
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string           `json:"content"`
+				ReasoningContent string           `json:"reasoning_content"`
+				ToolCalls        []nativeToolCall `json:"tool_calls"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -254,8 +257,23 @@ func (c *Client) post(ctx context.Context, payload []byte) (Response, error) {
 	if len(parsed.Choices) == 0 {
 		return Response{}, fmt.Errorf("llm: empty choices: %.400s", string(raw))
 	}
+	content := parsed.Choices[0].Message.Content
+	// No tools are declared in the request, yet some servers still parse the
+	// model's native tool markup out of the text and hand it back here. The
+	// calls are rewritten into the text protocol so that the agent loop sees
+	// exactly what it would have seen from a plain reply.
+	for _, tc := range parsed.Choices[0].Message.ToolCalls {
+		if tc.Function.Name == "" {
+			continue
+		}
+		args := strings.TrimSpace(tc.Function.Arguments)
+		if args == "" {
+			args = "{}"
+		}
+		content += "\n```tool\n{\"tool\":" + strconv.Quote(tc.Function.Name) + ",\"args\":" + args + "}\n```\n"
+	}
 	return Response{
-		Content: parsed.Choices[0].Message.Content,
+		Content: content,
 		Usage:   parsed.Usage,
 		Model:   parsed.Model,
 		Raw:     string(raw),
@@ -479,4 +497,13 @@ func envInt(k string, def int) int {
 		n = n*10 + int(r-'0')
 	}
 	return n
+}
+
+// nativeToolCall is the OpenAI-style tool call object some servers attach to
+// a reply even when the request declared no tools.
+type nativeToolCall struct {
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
 }

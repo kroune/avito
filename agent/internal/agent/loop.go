@@ -127,6 +127,11 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 
 		calls, ok := parseCalls(resp.Content)
 		if !ok {
+			// Keep the raw server reply: when a model answers in prose the
+			// interesting part is usually a field the text protocol ignores.
+			if resp.Raw != "" {
+				s.l.hook("raw", truncateRaw(resp.Raw, 4000))
+			}
 			s.msgs = append(s.msgs, llm.Message{Role: "user", Content: hintMissingBlock()})
 			s.l.hook("result", hintMissingBlock())
 			continue
@@ -466,4 +471,11 @@ func TranscriptHook(path string) func(role, content string) {
 		}
 		f.Write(append(raw, '\n'))
 	}
+}
+
+func truncateRaw(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }
