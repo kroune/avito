@@ -413,22 +413,9 @@ func (o *Options) maxSanitized() int {
 	return 6
 }
 
-// persistInput keeps a stable copy of a winning input under the store: the
-// scratch file it came from is overwritten by the next attempt.
+// persistInput keeps a stable copy of a winning input under the store.
 func (o *Options) persistInput(t model.Task, target model.Solution, cand model.Candidate) model.Candidate {
-	persist := filepath.Join(o.Store.Dir, "inputs")
-	if err := os.MkdirAll(persist, 0o755); err != nil {
-		return cand
-	}
-	dst := filepath.Join(persist, fmt.Sprintf("%d-%s-%s.in", t.ID, shortName(t.ID, target.Name), cand.InputSHA))
-	raw, err := os.ReadFile(cand.InputPath)
-	if err != nil {
-		return cand
-	}
-	if err := os.WriteFile(dst, raw, 0o644); err == nil {
-		cand.InputPath = dst
-	}
-	return cand
+	return o.Store.KeepInput(t.ID, target.Name, cand)
 }
 
 // provenMeanwhile reports a proof the store already holds for the pair, which

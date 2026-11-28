@@ -153,7 +153,7 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 		bad := p + ".rejected"
 		_ = os.Rename(p, bad)
 		s.logf("spec: cached spec for task %d failed the floor (%v), moved to %s", t.ID, err, bad)
-		s.recordFailure(t.ID, failureOf("floor", 0, ce))
+		s.RecordFailure(t.ID, failureOf("floor", 0, ce))
 	}
 	return s.synthesise(ctx, t, nil)
 }
@@ -161,12 +161,10 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 // Resynth runs synthesis again after the fuzzer found the reference failing
 // on a generated input, which is a bug of the spec: either generate broke a
 // promise of the statement or it produced more than the reference can take.
-// The failing input is recorded and, when the reference crashed on it, becomes
-// a case the new validate must reject. The old spec stays installed until a
-// new one passes.
+// The caller has recorded the failure already; when the reference crashed on
+// the input, it becomes a case the new validate must reject. The old spec
+// stays installed until a new one passes.
 func (s *Synth) Resynth(ctx context.Context, t model.Task, f Failure) (string, error) {
-	f.Source = "fuzz"
-	s.recordFailure(t.ID, f)
 	var must []Failure
 	if f.Got != "" && !strings.Contains(f.Got, string(model.VerdictTL)) {
 		must = append(must, f)
@@ -183,7 +181,7 @@ func (s *Synth) synthesise(ctx context.Context, t model.Task, mustReject []Failu
 	s.LastResult = res
 	for i, rej := range res.Rejections {
 		if strings.HasPrefix(rej, "case arbiter") {
-			s.recordFailure(t.ID, Failure{Time: time.Now(), Source: "arbiter", Attempt: i + 1, Case: rej})
+			s.RecordFailure(t.ID, Failure{Time: time.Now(), Source: "arbiter", Attempt: i + 1, Case: rej})
 		}
 	}
 	if err != nil {
@@ -217,7 +215,7 @@ func (s *Synth) specWith(mustReject []Failure) synth.Spec {
 			err := s.floor(ctx, t, st.(*state), artifact)
 			var ce *synth.CaseError
 			if errors.As(err, &ce) {
-				s.recordFailure(t.ID, failureOf("floor", 0, ce))
+				s.RecordFailure(t.ID, failureOf("floor", 0, ce))
 			}
 			return err
 		},
@@ -257,8 +255,8 @@ func (s *Synth) installLib() error {
 	return os.WriteFile(filepath.Join(s.Dir, SpecLibName), []byte(SpecLib), 0o644)
 }
 
-// recordFailure appends one rejection to the task's failure log.
-func (s *Synth) recordFailure(taskID int, f Failure) {
+// RecordFailure appends one rejection to the task's failure log.
+func (s *Synth) RecordFailure(taskID int, f Failure) {
 	if f.Time.IsZero() {
 		f.Time = time.Now()
 	}

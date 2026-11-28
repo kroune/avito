@@ -207,6 +207,27 @@ func (s *Store) Export(dir string) ([]string, error) {
 	return written, nil
 }
 
+// KeepInput copies a candidate's input file under <Dir>/inputs and points
+// the candidate at the copy. Scratch files are overwritten by the next
+// attempt, so every proof that reaches the store owns a stable copy. On any
+// failure the candidate is returned unchanged.
+func (s *Store) KeepInput(taskID int, target string, c model.Candidate) model.Candidate {
+	persist := filepath.Join(s.Dir, "inputs")
+	if err := os.MkdirAll(persist, 0o755); err != nil {
+		return c
+	}
+	short := trimPrefix(target, fmt.Sprintf("%d-", taskID))
+	dst := filepath.Join(persist, fmt.Sprintf("%d-%s-%s.in", taskID, short, c.InputSHA))
+	raw, err := os.ReadFile(c.InputPath)
+	if err != nil {
+		return c
+	}
+	if err := os.WriteFile(dst, raw, 0o644); err == nil {
+		c.InputPath = dst
+	}
+	return c
+}
+
 func key(taskID int, target, sha string) string {
 	return fmt.Sprintf("%d|%s|%s", taskID, target, sha)
 }

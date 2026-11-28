@@ -11,6 +11,13 @@ import (
 // wrong solution, one chosen strategy. Only that strategy is described, never
 // the whole catalog.
 func Attack(t model.Task, target model.Solution, s Strategy) string {
+	return AttackWith(t, target, s, nil)
+}
+
+// AttackWith is Attack plus the fuzzer status of the task, when a harness-side
+// fuzzer ran: the model is told what was already tried so it spends its turns
+// on the attacks a fuzzer cannot make.
+func AttackWith(t model.Task, target model.Solution, s Strategy, fz *FuzzStatus) string {
 	timeMS, tlMS, memMB, maxIn := limitsOr(t.Limits)
 
 	var b strings.Builder
@@ -62,6 +69,7 @@ func Attack(t model.Task, target model.Solution, s Strategy) string {
 	b.WriteString(fence(fenceLang(target.Lang), truncate(target.Source, MaxDocBytes)))
 	b.WriteString("\n\n")
 	b.WriteString(diagnosticsSection(target))
+	b.WriteString(fuzzSection(fz))
 
 	b.WriteString("## Strategy\n\n")
 	fmt.Fprintf(&b, "Name: %s\n", s.Name)

@@ -56,49 +56,6 @@ func fiveTask() model.Task {
 	}
 }
 
-// GoodSpec is a correct spec for fiveTask. It is exported for the pipeline
-// and fuzz tests, which drive the fuzzer with it.
-const GoodSpec = `import speclib
-from speclib import Gen
-
-LIM = 10**6
-PROFILES = ["boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size"]
-
-
-def validate(data):
-    def body(r):
-        r.read_ints(5, 1, LIM, "value")
-        r.read_eof()
-    return speclib.validate_with(body, data)
-
-
-def generate(seed, profile):
-    g = Gen(seed, profile)
-    if profile == "boundary_min":
-        v = [1, 1, 1, 1, 1]
-        v[seed % 5] = 2
-    elif profile == "boundary_max":
-        v = [LIM] * 5
-        v[seed % 5] = LIM - 1
-    elif profile == "degenerate":
-        k = g.randint(1, 5)
-        v = [k] * 5
-    elif profile == "tiny":
-        v = [g.randint(1, 3) for _ in range(5)]
-    elif profile == "small":
-        v = [g.randint(1, 30) for _ in range(5)]
-    elif profile == "random":
-        v = [g.randint(1, LIM) for _ in range(5)]
-    else:
-        v = [g.randint(LIM - 10, LIM) for _ in range(5)]
-    g.line(*v)
-    return g.bytes()
-
-
-if __name__ == "__main__":
-    speclib.cli(validate, generate, PROFILES)
-`
-
 // selfContradictingSpec generates a zero in the tiny profile, which its own
 // validate forbids.
 var selfContradictingSpec = strings.Replace(GoodSpec, "v = [g.randint(1, 3) for _ in range(5)]", "v = [g.randint(0, 3) for _ in range(5)]\n        v[0] = 0", 1)

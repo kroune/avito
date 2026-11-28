@@ -137,10 +137,13 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 	switch ref.Verdict {
 	case model.VerdictOK:
 	case model.VerdictCE, model.VerdictError:
-		return Result{Reason: "harness could not run the reference: " + string(ref.Verdict)}, nil
+		res.Reason = "harness could not run the reference: " + string(ref.Verdict)
+		return res, nil
 	default:
-		return Result{Reason: "reference solution did not accept the input: " + string(ref.Verdict) +
-			shortTail(ref.Stderr)}, nil
+		// The evidence stays on the result: a caller that drives a spec's
+		// generator needs to know that the reference, not the target, failed.
+		res.Reason = "reference solution did not accept the input: " + string(ref.Verdict) + shortTail(ref.Stderr)
+		return res, nil
 	}
 
 	// The cheap pass runs once so that many candidates can be screened in
