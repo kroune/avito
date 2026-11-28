@@ -48,7 +48,7 @@ Inputs can be as large as the statement allows, one or two megabytes: run in lin
 Every sample input exits 0. The empty file exits 1. Every sample with the token xyz appended on a new line exits 1. Every sample with its first token replaced by a 40-digit number exits 1. Every sample with its last line removed exits 1 (samples with two or more lines). A file holding Python source exits 1, not 2. Each run must finish within 10 seconds, exit 0 or 1, and never die of an uncaught exception. These tests are necessary, not sufficient: write a few invalid inputs of your own, one per constraint of the statement, and make sure each is rejected, and write a valid input of the largest allowed size and make sure it is accepted quickly.
 
 ## Tool protocol
-You act by emitting exactly one fenced block per reply, tagged tool, holding one JSON object. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
+You act by emitting fenced blocks tagged tool, each holding one JSON object. Several blocks in one reply run in order, and batching related actions into one reply is cheaper than one action per turn, because every turn re-sends the whole conversation. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
 
 <fence>tool
 {"tool":"write","args":{"path":"validator.py","content":"import sys\nprint('ok')\nsys.exit(0)\n"}}

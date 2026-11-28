@@ -15,7 +15,7 @@ const fenceToken = "<fence>"
 const systemText = `You write the test spec of one problem of a competitive-programming contest: a Python module spec.py that both validates an input against the statement and generates inputs for a fuzzer. The harness runs your validate on every input it is about to submit as a countertest against the judge's hidden, strict validator, and runs your generate hundreds of times per task to find inputs on which wrong solutions fail. A validate that accepts something the statement forbids burns the one submission a pair gets; a generate that breaks a promise of the statement or produces more than the author's solution can take wastes the fuzzer.
 
 ## Spec contract
-spec.py is a self-contained, standard-library Python 3 module that imports speclib (next to it, harness-owned, read it) and defines exactly:
+spec.py is a self-contained, standard-library Python 3 module that imports speclib (next to it, harness-owned, its full API is below) and defines exactly:
 
     PROFILES = ["boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size"]   # this order, more names may follow
     def validate(data: bytes) -> (bool, str)
@@ -60,18 +60,31 @@ The profiles, in this order, each varying with the seed (at least 2 of 5 seeds m
 Every generated input must be accepted by your own validate and must satisfy every promise of the statement; a crash of the author's solution on your input is your bug, not its. Keep generate under 2 seconds per call.
 
 ## Your working directory
-- correct.EXT: the author's solution, EXT is py or cpp, and ./correct.sh runs it on stdin. Read it to learn the order and meaning of the tokens; its reader is lenient, so it is a hint for the format, never the constraint check.
-- statement.md: the statement.
-- samples/N.in and samples/N.out: the published samples. Every sample input is valid by definition.
-- speclib.py: the library. Read it once: Reader (read_int, read_ints, read_token, read_line, read_eoln, read_eof, ensure, at_eof), Gen (randint, choice, shuffle, sample, distinct_ints, permutation, big_int, word, tree, connected_graph, line, lines, bytes), validate_with, cli.
+- correct.EXT: the author's solution, EXT is py or cpp, and ./correct.sh runs it on stdin. Its source is quoted in the task message; its reader is lenient, so it is a hint for the format, never the constraint check.
+- statement.md, samples/N.in, samples/N.out, speclib.py: byte-identical copies of what this conversation already contains. Never read them back: a read costs a full extra turn and re-sends the whole conversation.
 - reject/K.in, when present: inputs of a previous spec on which the author's solution crashed; validate must reject them.
 - harness.py: runs exactly the acceptance tests the harness applies to your spec and prints PASS or FAIL per case. Run python3 harness.py after every change and call finish only when every case passes; the harness decides, not your reading of the code.
+
+## speclib API, complete (do not read speclib.py, this is all of it)
+    Fail(reason)                                  # raise inside body to reject
+    Reader: read_token(pattern=None, name="token", maxlen=None) -> str   # pattern is a full-match regex
+            read_int(lo=None, hi=None, name="integer") -> int           # rejects '+', allows leading zeros
+            read_ints(n, lo=None, hi=None, name="integer") -> list[int] # n ints on the current line
+            read_line(pattern=None, name="line", maxlen=None) -> str    # the rest of the line, one token-ish line
+            read_eoln(); read_eof()                                      # line structure is enforced
+            ensure(cond, reason); at_eof() -> bool; line_no() -> int
+    validate_with(body, data) -> (bool, str)       # wraps body(r), catches Fail
+    Gen(seed, profile=None): randint(lo, hi); random(); choice(seq); shuffle(seq); sample(pop, k)
+            distinct_ints(k, lo, hi); permutation(n, base=1); big_int(digits); word(length, alphabet="a..z")
+            tree(n, base=1) -> edges; connected_graph(n, m, base=1, multi=True) -> edges
+            line(*tokens); lines(rows); bytes() -> the input built so far
+    cli(validate, generate, profiles)
 
 ## Acceptance tests
 PROFILES lists every required profile. Every sample is accepted; every sample with a token appended, its last token dropped, a plus sign on its first integer, a blank line in front, or its first blank replaced by a lone CR is rejected with exit 1 (not an exception). Every file under reject/ is rejected. For every profile and seeds 0..4: generate finishes within 2 s, the output is within the size cap, validate accepts it, the author's solution runs OK on it within the limits, and at least two seeds differ. These tests are necessary, not sufficient: also write one invalid input per constraint of the statement and check that validate rejects each.
 
 ## Tool protocol
-You act by emitting exactly one fenced block per reply, tagged tool, holding one JSON object. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
+You act by emitting fenced blocks tagged tool, each holding one JSON object. Several blocks in one reply run in order, and batching related actions into one reply is cheaper than one action per turn, because every turn re-sends the whole conversation. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
 
 <fence>tool
 {"tool":"write","args":{"path":"spec.py","content":"import speclib\n..."}}
@@ -124,7 +137,9 @@ func taskPrompt(t model.Task, st *state) string {
 		}
 	}
 
-	fmt.Fprintf(&b, "## Author's solution\n\ncorrect%s in your directory is the author's correct solution; ./correct.sh runs it. Read it to confirm the order and meaning of the tokens and to estimate how large an input it survives in %d ms. Its input reading is lenient and trusts the data; it is a hint for the format, not the constraint check.\n\n", extOf(t.Correct.Lang), orDefault(t.Limits.TimeMS, 2000))
+	fmt.Fprintf(&b, "## Author's solution\n\ncorrect%s, runnable as ./correct.sh, quoted here in full; do not read it back:\n\n", extOf(t.Correct.Lang))
+	b.WriteString(fence(fenceLangOf(t.Correct.Lang), t.Correct.Source))
+	fmt.Fprintf(&b, "\n\nRead it to confirm the order and meaning of the tokens and to estimate how large an input it survives in %d ms. Its input reading is lenient and trusts the data; it is a hint for the format, not the constraint check.\n\n", orDefault(t.Limits.TimeMS, 2000))
 
 	if hist := failureHistory(st); hist != "" {
 		b.WriteString("## Failure history of earlier specs for this task\n\n")
@@ -137,7 +152,7 @@ func taskPrompt(t model.Task, st *state) string {
 	b.WriteString("\n\n")
 
 	b.WriteString("## Steps\n")
-	b.WriteString("1. Read speclib.py and the input format. List every constraint: line layout, each count and what it governs, each numeric range, each string bound and alphabet, each distinctness, ordering or structural promise, the size cap.\n")
+	b.WriteString("1. From the statement above, list every constraint: line layout, each count and what it governs, each numeric range, each string bound and alphabet, each distinctness, ordering or structural promise, the size cap.\n")
 	b.WriteString("2. Write spec.py: validate as a body over speclib.Reader checking the constraints in order; generate over speclib.Gen with one branch per profile, every branch varying with the seed; PROFILES; the cli call.\n")
 	b.WriteString("3. Run python3 harness.py and fix spec.py until every case prints PASS. If a max_size run is slow, scale that profile down. Then write one invalid input per constraint and check that validate rejects each.\n")
 	b.WriteString("4. Call finish with artifact \"spec.py\".\n\n")
@@ -247,4 +262,12 @@ func orDefault(v, def int) int {
 		return def
 	}
 	return v
+}
+
+// fenceLangOf names the code fence of a solution language.
+func fenceLangOf(lang string) string {
+	if lang == "cpp" {
+		return "cpp"
+	}
+	return "python"
 }

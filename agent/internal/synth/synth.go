@@ -69,6 +69,11 @@ type Options struct {
 	MaxRounds int           // feedback rounds after the first attempt, default 3
 	Wall      time.Duration // wall clock per agent step, default 6 minutes
 	Arbiter   Arbiter       // optional second opinion after the floor
+	// MaxInputTokens caps the input tokens of the whole synthesis session.
+	// Input cost is quadratic in turns because every call re-sends the
+	// conversation, so a session that degenerates into tiny repeated replies
+	// must be stopped by spend, not only by turn count. Default 120k.
+	MaxInputTokens int
 }
 
 // Result is what a run produced, including its cost, so that two
@@ -105,6 +110,10 @@ func Run(ctx context.Context, o Options, t model.Task, spec Spec, wsDir string) 
 	if maxTurns <= 0 {
 		maxTurns = 10
 	}
+	maxInput := o.MaxInputTokens
+	if maxInput <= 0 {
+		maxInput = 120_000
+	}
 
 	if err := os.RemoveAll(wsDir); err != nil {
 		return res, err
@@ -119,12 +128,13 @@ func Run(ctx context.Context, o Options, t model.Task, spec Spec, wsDir string) 
 	}
 
 	loop := &agent.Loop{
-		LLM:      o.LLM,
-		Tools:    ws.Tools(),
-		MaxTurns: maxTurns,
-		MaxWall:  wall,
-		Log:      o.Logf,
-		Hook:     agent.TranscriptHook(filepath.Join(wsDir, "transcript.jsonl")),
+		LLM:            o.LLM,
+		Tools:          ws.Tools(),
+		MaxTurns:       maxTurns,
+		MaxWall:        wall,
+		MaxInputTokens: maxInput,
+		Log:            o.Logf,
+		Hook:           agent.TranscriptHook(filepath.Join(wsDir, "transcript.jsonl")),
 	}
 	sess := agent.NewSession(loop, spec.System(), spec.Task(t, state))
 

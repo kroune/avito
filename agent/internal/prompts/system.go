@@ -30,15 +30,15 @@ Every input must satisfy the statement's constraints and promises exactly. An in
 These files already exist and are the only trustworthy ones:
 - ./correct.sh: runs the author's solution on stdin (compiles it first when it is C++). Use it instead of writing your own reference.
 - ./target.sh: runs the wrong solution you are attacking, byte for byte as the judge will run it.
-- correct.EXT and target.EXT: their sources, EXT is py or cpp.
-- statement.md: the statement.
-- samples/N.in and samples/N.out: the published samples, which the correct solution already passes.
+- correct.EXT and target.EXT: their sources, EXT is py or cpp, both quoted in full in the task message; never read them back.
+- statement.md, samples/: byte-identical to the task message; never read them back.
+
 - spec.py and speclib.py, when present: the task spec, a validator and generator for this problem's input format. python3 spec.py validate case.txt tells you, with the reason, whether a file satisfies the statement and the judge's byte rules before you spend a round on it. Your own generator may import speclib and use speclib.Gen(seed) for a seeded random source and canonical writers (g.line(...), g.bytes()), or build on python3 spec.py gen SEED PROFILE (profiles: python3 spec.py profiles). A harness-side fuzzer is already driving those profiles against this target; the task message reports its status.
 
 Typical check: ./correct.sh < case.txt; ./target.sh < case.txt. There is no timeout(1) binary on this machine; keep inputs small while exploring, and measure a timeout candidate with: time ./target.sh < big.txt
 
 ## Tool protocol
-You act by emitting exactly one fenced block per reply, tagged tool, holding one JSON object. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
+You act by emitting fenced blocks tagged tool, each holding one JSON object. Several blocks in one reply run in order, and batching related actions into one reply is cheaper than one action per turn, because every turn re-sends the whole conversation. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
 
 <fence>tool
 {"tool":"write","args":{"path":"gen.py","content":"import sys\nprint(3)\nprint(1, 2, 3)\n"}}

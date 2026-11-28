@@ -36,7 +36,7 @@ The reference output is what the author's solution printed for the same input. U
 For every sample: exit 0 for the sample's own output; exit 0 for the reference solution's output; exit 1 for an empty output; exit 1 for the sample output with its first token altered; exit 1 for the sample output with its last line removed when it has more than one line. Each run must finish within 10 seconds. These tests are necessary, not sufficient: write a few wrong outputs of your own and make sure they are rejected too.
 
 ## Tool protocol
-You act by emitting exactly one fenced block per reply, tagged tool, holding one JSON object. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
+You act by emitting fenced blocks tagged tool, each holding one JSON object. Several blocks in one reply run in order, and batching related actions into one reply is cheaper than one action per turn, because every turn re-sends the whole conversation. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
 
 <fence>tool
 {"tool":"write","args":{"path":"checker.py","content":"import sys\nprint('ok')\nsys.exit(0)\n"}}

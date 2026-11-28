@@ -125,6 +125,15 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 		s.l.hook("assistant", resp.Content)
 		s.logf("assistant turn %d: %d bytes out", turn, len(resp.Content))
 
+		// Three identical replies in a row mean the session is reproducing
+		// itself, not working: every further turn would re-send the whole
+		// conversation to receive the same bytes again.
+		if n := len(s.msgs); n >= 5 && s.msgs[n-1].Content == s.msgs[n-3].Content && s.msgs[n-1].Content == s.msgs[n-5].Content &&
+			s.msgs[n-1].Role == "assistant" && s.msgs[n-3].Role == "assistant" && s.msgs[n-5].Role == "assistant" {
+			ev.Err = "aborted: the model repeated the same reply three times"
+			return ev, nil
+		}
+
 		calls, ok := parseCalls(resp.Content)
 		if !ok {
 			// Keep the raw server reply: when a model answers in prose the
@@ -398,14 +407,14 @@ func renderResults(results []string, used, max int, lastTurn bool) string {
 	case left == 2:
 		b.WriteString("Two turns left. Finish on the next turn unless one more check is essential.")
 	default:
-		fmt.Fprintf(&b, "Turn %d of %d. Continue. Reply with one ```tool block per action.", used, max)
+		fmt.Fprintf(&b, "Turn %d of %d. Continue. Batch related actions as several ```tool blocks in one reply.", used, max)
 	}
 	return b.String()
 }
 
 func hintMissingBlock() string {
 	return "Your reply contained no ```tool block, so nothing was executed.\n\n" +
-		"Reply with exactly one fenced block per action, for example:\n\n" +
+		"Reply with fenced blocks, one JSON object per block (several blocks run in order), for example:\n\n" +
 		"```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1)\"}}\n```\n\n" +
 		"When the artifact is ready, call finish:\n\n" +
 		"```tool\n{\"tool\":\"finish\",\"args\":{\"notes\":\"why this should work\",\"artifact\":\"gen.py\"}}\n```"
