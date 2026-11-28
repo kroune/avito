@@ -43,6 +43,7 @@ type Runner interface {
 
 // Local runs solutions as local child processes.
 type Local struct {
+	Python  string // interpreter for Python solutions; empty means "python3"
 	BinDir  string // where compiled C++ binaries are cached
 	WorkDir string // scratch directory for stdin/stdout files
 	// CPUPaddingMS is added to the judge threshold to form the wall timeout,
@@ -66,7 +67,25 @@ func NewLocal(binDir, workDir string) *Local {
 	if abs, err := filepath.Abs(workDir); err == nil {
 		workDir = abs
 	}
-	return &Local{BinDir: binDir, WorkDir: workDir, CPUPaddingMS: 3000, MaxOutputB: 1 << 20}
+	return &Local{BinDir: binDir, WorkDir: workDir, CPUPaddingMS: 3000, MaxOutputB: 1 << 20, Python: PythonPath()}
+}
+
+func (l *Local) python() string {
+	if l.Python != "" {
+		return l.Python
+	}
+	return "python3"
+}
+
+// PythonPath picks the interpreter for Python solutions: $HACK_PYTHON when
+// set, else "python3" from PATH. The judge runs a stock CPython; Apple's 3.9
+// differs in ways that hide real crashes (it has no int/str digit limit, for
+// one), so a run that matters should point this at a stock 3.11+ build.
+func PythonPath() string {
+	if p := os.Getenv("HACK_PYTHON"); p != "" {
+		return p
+	}
+	return "python3"
 }
 
 func (l *Local) Name() string { return "local" }
@@ -182,7 +201,7 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 	var args []string
 	switch spec.Sol.Lang {
 	case "py":
-		name, args = "python3", []string{spec.Sol.Path}
+		name, args = l.python(), []string{spec.Sol.Path}
 	case "cpp":
 		bin, err := l.binary(ctx, spec.Sol)
 		if err != nil {

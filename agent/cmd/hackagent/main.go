@@ -66,6 +66,8 @@ func main() {
 		err = cmdChecker(ctx, os.Args[2:])
 	case "gate":
 		err = cmdGate(ctx, os.Args[2:])
+	case "recheck":
+		err = cmdRecheck(ctx, os.Args[2:])
 	case "report":
 		err = cmdReport(os.Args[2:])
 	case "export":
@@ -622,4 +624,90 @@ func clip(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// cmdRecheck pushes every accepted record through the gate again under the
+// current environment (interpreter, compiler flags, checkers) and demotes the
+// ones that no longer hold. A proof is only as good as the environment it was
+// measured in, so this runs after every change to the runner.
+func cmdRecheck(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("recheck", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	taskIDs := fs.String("tasks", "", "comma separated problem ids, default all")
+	fs.Parse(args)
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	if modes, err := readModes(filepath.Join(*dir, "answer-modes.json")); err == nil {
+		for i := range tasks {
+			if m, ok := modes[tasks[i].ID]; ok {
+				tasks[i].AnswerMode = model.AnswerMode(m)
+			}
+		}
+	}
+	sel := parseIntSet(*taskIDs)
+	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	if err != nil {
+		return err
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	local.TimingSem = make(chan struct{}, 1)
+	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
+	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers"), Logf: log.Printf}
+	log.Printf("python: %s", runner.PythonPath())
+	kept, demoted := 0, 0
+	for _, t := range tasks {
+		if len(sel) > 0 && !sel[t.ID] {
+			continue
+		}
+		gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: t.Limits.MaxInputB, CheckerFor: synth.Cached}
+		wrong := map[string]model.Solution{}
+		for _, w := range t.Wrong {
+			wrong[w.Name] = w
+		}
+		verdicts := map[string]verify.Result{}
+		all, err := st.LoadAll(t.ID)
+		if err != nil {
+			return err
+		}
+		for _, c := range all {
+			if !c.Accepted {
+				continue
+			}
+			w, ok := wrong[c.Target]
+			if !ok {
+				continue
+			}
+			res, err := gate.Check(ctx, t, w, c.InputPath, c.Strategy, filepath.Join(*dir, "tmp"))
+			if err != nil {
+				return err
+			}
+			verdicts[c.InputSHA+c.Target] = res
+			if res.Accepted {
+				kept++
+				continue
+			}
+			demoted++
+			log.Printf("[%s] DEMOTED %s/%s: %s", c.Target, c.Evidence.TargetVerdict, c.Strategy, res.Reason)
+		}
+		if err := st.Rewrite(t.ID, func(c model.Candidate) (model.Candidate, bool) {
+			res, ok := verdicts[c.InputSHA+c.Target]
+			if !ok || !c.Accepted {
+				return c, true
+			}
+			if res.Accepted {
+				c.Evidence = res.Candidate.Evidence
+				c.Score = res.Candidate.Score
+				return c, true
+			}
+			c.Accepted = false
+			c.Reject = "recheck: " + res.Reason
+			return c, true
+		}); err != nil {
+			return err
+		}
+	}
+	log.Printf("recheck: %d kept, %d demoted", kept, demoted)
+	return nil
 }

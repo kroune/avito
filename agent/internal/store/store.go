@@ -8,6 +8,7 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -189,4 +190,33 @@ func trimPrefix(s, prefix string) string {
 		return s[len(prefix):]
 	}
 	return s
+}
+
+// Rewrite replaces the records of one task with those returned by fn, which
+// receives every record in file order and may change or drop them. The file is
+// written atomically, so a crash leaves either the old or the new content.
+func (s *Store) Rewrite(taskID int, fn func(c model.Candidate) (model.Candidate, bool)) error {
+	all, err := s.LoadAll(taskID)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	for _, c := range all {
+		nc, keep := fn(c)
+		if !keep {
+			continue
+		}
+		raw, err := json.Marshal(nc)
+		if err != nil {
+			return err
+		}
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	path := filepath.Join(s.Dir, fmt.Sprintf("%d.jsonl", taskID))
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }

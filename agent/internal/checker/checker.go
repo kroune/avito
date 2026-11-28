@@ -247,7 +247,7 @@ func Run(ctx context.Context, checkerPath, inputPath, refOut, targetOut string) 
 
 	cctx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "python3", absChecker, absIn, refPath, tgtPath)
+	cmd := exec.CommandContext(cctx, runner.PythonPath(), absChecker, absIn, refPath, tgtPath)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
 	var stdout, stderr limited

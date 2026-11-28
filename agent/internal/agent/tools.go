@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -108,6 +109,12 @@ func (w *Workspace) Tools() []Tool {
 				IsolateProcess(cmd)
 				cmd.Dir = w.Root
 				cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1")
+				// The model types python3; make it the same interpreter the
+				// verifier uses, or what it observes in bash and what the gate
+				// measures would disagree.
+				if py := os.Getenv("HACK_PYTHON"); py != "" {
+					cmd.Env = append(cmd.Env, "PATH="+pythonFirstPath(py))
+				}
 				var out limited
 				out.limit = 32 << 10
 				cmd.Stdout = &out
@@ -149,3 +156,28 @@ func (l *limited) Write(p []byte) (int, error) {
 }
 
 func (l *limited) String() string { return l.buf.String() }
+
+// pythonFirstPath returns PATH with a shim directory in front where python3
+// points at py. The directory is created once per process under the temp dir.
+func pythonFirstPath(py string) string {
+	shimOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "hack-python-shim-")
+		if err != nil {
+			return
+		}
+		link := filepath.Join(dir, "python3")
+		if err := os.Symlink(py, link); err != nil {
+			return
+		}
+		shimDir = dir
+	})
+	if shimDir == "" {
+		return os.Getenv("PATH")
+	}
+	return shimDir + string(os.PathListSeparator) + os.Getenv("PATH")
+}
+
+var (
+	shimOnce sync.Once
+	shimDir  string
+)

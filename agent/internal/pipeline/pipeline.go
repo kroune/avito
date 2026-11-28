@@ -406,7 +406,7 @@ func launcher(base, lang string) string {
 	}
 	return "#!/bin/sh\n" +
 		"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
-		"exec python3 \"$d/" + base + ".py\" \"$@\"\n"
+		"exec " + runner.PythonPath() + " \"$d/" + base + ".py\" \"$@\"\n"
 }
 
 // transcriptHook appends every message of an agent session to a JSONL file, so a
@@ -451,7 +451,7 @@ func (o *Options) sampleGenerator(ctx context.Context, ws *agent.Workspace, genP
 		}
 		seedStr := fmt.Sprintf("%d", seed)
 		cctx, cancel := context.WithTimeout(ctx, o.GenTimeout)
-		cmd := exec.CommandContext(cctx, "python3", genPath, seedStr)
+		cmd := exec.CommandContext(cctx, runner.PythonPath(), genPath, seedStr)
 		agent.IsolateProcess(cmd)
 		cmd.Dir = ws.Root
 		cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
