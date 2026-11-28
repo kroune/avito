@@ -84,6 +84,10 @@ may not expose `tool_calls` for the hosted model, and the same loop must work
 against the development model, so the model replies with a fenced JSON block and
 the loop executes it.
 
+## Experiments
+
+Every opt-in flag, its measured effect and where the raw data lives: `EXPERIMENTS.md`.
+
 ## Usage
 
 ```bash
