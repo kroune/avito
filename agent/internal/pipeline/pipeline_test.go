@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ import (
 	"hackagent/internal/model"
 	"hackagent/internal/prompts"
 	"hackagent/internal/runner"
+	"hackagent/internal/sched"
+	"hackagent/internal/spec"
 	"hackagent/internal/store"
 	"hackagent/internal/verify"
 )
@@ -341,5 +344,56 @@ func TestCrossGateProvesSiblingsWithoutModelCalls(t *testing.T) {
 	}
 	if got := atomic.LoadInt64(calls); got != 2 {
 		t.Fatalf("model called for a pair that was already proven: %d calls", got)
+	}
+}
+
+func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
+	dir := t.TempDir()
+	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"from speclib import Gen\\ng = Gen(0)\\ng.line(1, 2)\\nimport sys\\nsys.stdout.buffer.write(g.bytes())\\n\"}}\n```"
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"gen.py\"}}\n```"
+	srv, _ := scriptedLLM(t, []string{write, finish})
+	task := testTask()
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictRE},
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+	specPath := filepath.Join(dir, "specs", "1.py")
+	if err := os.MkdirAll(filepath.Dir(specPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(specPath, []byte(spec.GoodSpec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	opts.SpecFor = func(model.Task) string { return specPath }
+	opts.FuzzStatus = func(model.Task, model.Solution) *prompts.FuzzStatus {
+		return &prompts.FuzzStatus{Running: true, Profiles: []prompts.FuzzProfile{{Name: "tiny", Tried: 7, Survived: 7}}}
+	}
+	opts.Sched = sched.New(2, 1)
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if !res.Found {
+		t.Fatalf("expected a proof, got %+v", res)
+	}
+	wsDir := filepath.Join(dir, "work", "1-1", "gen_families")
+	for _, name := range []string{"spec.py", "speclib.py"} {
+		if _, err := os.Stat(filepath.Join(wsDir, name)); err != nil {
+			t.Fatalf("%s must be seeded into the workspace: %v", name, err)
+		}
+	}
+	transcript, err := os.ReadFile(filepath.Join(wsDir, "transcript.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Fuzzer status", "| tiny | 7 | 7 |", "do not write a brute-force loop", "spec.py validate"} {
+		if !strings.Contains(string(transcript), want) {
+			t.Fatalf("prompt lacks %q", want)
+		}
+	}
+	best, _ := opts.Store.Best(1, "1-1")
+	if best.Artifact != "generator" {
+		t.Fatalf("artifact kind %q, want generator", best.Artifact)
+	}
+	if raw, _ := os.ReadFile(best.InputPath); string(raw) != "1 2\n" {
+		t.Fatalf("a generator built on speclib must produce the input: %q", raw)
 	}
 }

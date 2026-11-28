@@ -6,6 +6,8 @@
 //	hackagent classify  decide per problem whether several answers are correct
 //	hackagent run       attack broken solutions and store proven countertests
 //	hackagent checker   synthesise and validate the output checker of one problem
+//	hackagent validator synthesise and validate the input validator of one problem
+//	hackagent spec      synthesise and validate the task spec (validator + generator) of one problem
 //	hackagent gate      check a single input against a single solution
 //	hackagent report    summarise what is proven so far
 //	hackagent export    write submission files
@@ -14,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -31,11 +34,14 @@ import (
 	"hackagent/internal/arbiter"
 	"hackagent/internal/checker"
 	"hackagent/internal/fetch"
+	"hackagent/internal/fuzz"
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/pipeline"
 	"hackagent/internal/prompts"
 	"hackagent/internal/runner"
+	"hackagent/internal/sched"
+	"hackagent/internal/spec"
 	"hackagent/internal/store"
 	"hackagent/internal/synth"
 	"hackagent/internal/validator"
@@ -71,6 +77,8 @@ func main() {
 		err = cmdChecker(ctx, os.Args[2:])
 	case "validator":
 		err = cmdValidator(ctx, os.Args[2:])
+	case "spec":
+		err = cmdSpec(ctx, os.Args[2:])
 	case "gate":
 		err = cmdGate(ctx, os.Args[2:])
 	case "recheck":
@@ -96,6 +104,8 @@ func usage() {
   classify  detect problems with several correct answers
   run       attack broken solutions
   checker   synthesise and validate the output checker of one problem
+  validator synthesise and validate the input validator of one problem
+  spec      synthesise and validate the task spec (validator + generator) of one problem
   gate      check one input file against the wrong solutions of a task
   report    summarise the store
   export    write submission files
@@ -201,6 +211,13 @@ func cmdRun(ctx context.Context, args []string) error {
 	arbiterValidators := fs.Bool("arbiter-validators", false, "add an LLM reviewer to validator synthesis (measured: no bugs found, tokens x3)")
 	noCross := fs.Bool("no-cross-gate", false, "do not try reference-accepted candidates against the task's other wrong solutions (ablation)")
 	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest, including ones proven by cross-gating during the run")
+	useSpecs := fs.Bool("specs", true, "synthesise a task spec (validator + generator) per task; its validate replaces the plain validator in the gate and its generator feeds the fuzzer")
+	arbiterSpecs := fs.Bool("arbiter-specs", true, "add an LLM reviewer to spec synthesis")
+	useFuzz := fs.Bool("fuzz", true, "run the harness-side fuzzer per task over the spec's profiles, token-free, before and alongside the model")
+	fuzzMax := fs.Int("fuzz-max", 300, "generated inputs per task the fuzzer may draw")
+	fuzzHead := fs.Duration("fuzz-head-start", 90*time.Second, "how long a task's pair workers wait for the fuzzer before their first model call")
+	slots := fs.Int("slots", 0, "runner slots shared by gate checks, 0 means NumCPU-1")
+	modelSlots := fs.Int("model-slots", 2, "slots reserved for model-assisted gate checks; the fuzzer only uses slots beyond these")
 	fs.Parse(args)
 
 	tasks, err := fetch.LoadManifest(*dir)
@@ -235,6 +252,15 @@ func cmdRun(ctx context.Context, args []string) error {
 	// One serialised lane for measured timing, everything else runs in parallel.
 	local.TimingSem = make(chan struct{}, 1)
 	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4}
+	// A checker that rejects the reference's own output is logged next to
+	// the checker and distrusted by the gate for the rest of the run.
+	gate.OnCheckerFailure = func(t model.Task, inputPath, reason string) {
+		log.Printf("task %d: CHECKER BROKEN, rejects the reference's own output on %s: %s", t.ID, inputPath, reason)
+		appendJSONL(filepath.Join(*dir, "checkers", fmt.Sprintf("%d.failures.jsonl", t.ID)), map[string]any{
+			"time": time.Now(), "source": "gate", "case": "reference output rejected", "got": reason, "input": readClip(inputPath, 2000),
+		})
+	}
+	scheduler := sched.New(*slots, *modelSlots)
 	opts := &pipeline.Options{
 		WorkDir:       workDir,
 		Gate:          gate,
@@ -249,6 +275,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		Lint:          *lint,
 		SkipProven:    *onlyPending,
 		NoCrossGate:   *noCross,
+		Sched:         scheduler,
 		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
 	}
 
@@ -333,7 +360,90 @@ func cmdRun(ctx context.Context, args []string) error {
 		gate.Validate = validator.Run
 	}
 
-	log.Printf("running %d pairs with %d workers, model %s", len(jobs), *workers, client.Model())
+	// The task spec is the validator the gate prefers when it exists, and
+	// the generator the fuzzer draws from. Synthesis cost is logged per task.
+	var specs *spec.Synth
+	if *useSpecs {
+		specs = &spec.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "specs"), Logf: log.Printf}
+		if *arbiterSpecs {
+			specs.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+		}
+		done := map[int]bool{}
+		for _, j := range jobs {
+			if done[j.t.ID] {
+				continue
+			}
+			done[j.t.ID] = true
+			started := time.Now()
+			path, err := specs.Ensure(ctx, j.t)
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case err != nil:
+				log.Printf("task %d: no spec, plain validator and no fuzzer: %v", j.t.ID, err)
+			default:
+				log.Printf("task %d: spec %s", j.t.ID, path)
+			}
+			if specs.LastResult.Attempts > 0 {
+				logSynth("spec", j.t.ID, specs.LastResult, time.Since(started), err)
+			}
+		}
+		plainFor, plainRun := gate.ValidatorFor, gate.Validate
+		gate.ValidatorFor = func(t model.Task) string {
+			if p := specs.Cached(t); p != "" {
+				return p
+			}
+			if plainFor != nil {
+				return plainFor(t)
+			}
+			return ""
+		}
+		gate.Validate = func(ctx context.Context, path, input string) (bool, string, error) {
+			if filepath.Dir(path) == filepath.Clean(specs.Dir) {
+				return spec.Validate(ctx, path, input)
+			}
+			if plainRun != nil {
+				return plainRun(ctx, path, input)
+			}
+			return validator.Run(ctx, path, input)
+		}
+		opts.SpecFor = specs.Cached
+	}
+
+	// One fuzzer goroutine per task with a spec. Pair workers of that task
+	// wait for its head start before the first model call; the fuzzer keeps
+	// running in the background until the run ends or every pair is proven.
+	ready := map[int]chan struct{}{}
+	var fuzzWG sync.WaitGroup
+	fuzzCtx, stopFuzz := context.WithCancel(ctx)
+	defer stopFuzz()
+	var fuzzer *fuzz.Fuzzer
+	if *useFuzz && specs != nil {
+		fuzzer = &fuzz.Fuzzer{Spec: specs, Gate: gate, Store: st, Sched: scheduler, WorkDir: workDir,
+			MaxInputs: *fuzzMax, HeadStart: *fuzzHead, Resynth: specs.Resynth, Logf: log.Printf}
+		opts.FuzzStatus = func(t model.Task, target model.Solution) *prompts.FuzzStatus {
+			return fuzzer.Status(t.ID).Snapshot(target.Name)
+		}
+	}
+	for _, j := range jobs {
+		if _, ok := ready[j.t.ID]; ok {
+			continue
+		}
+		ch := make(chan struct{})
+		ready[j.t.ID] = ch
+		if fuzzer == nil || specs.Cached(j.t) == "" {
+			close(ch)
+			continue
+		}
+		fuzzWG.Add(1)
+		go func(t model.Task) {
+			defer fuzzWG.Done()
+			fuzzer.Run(fuzzCtx, t, ch)
+		}(j.t)
+	}
+
+	log.Printf("running %d pairs with %d workers, %d slots (%d reserved for the model), fuzz=%v, model %s",
+		len(jobs), *workers, scheduler.Slots(), scheduler.Reserve(), fuzzer != nil, client.Model())
 
 	sem := make(chan struct{}, *workers)
 	var wg sync.WaitGroup
@@ -346,6 +456,11 @@ func cmdRun(ctx context.Context, args []string) error {
 		wg.Add(1)
 		go func(j job) {
 			defer wg.Done()
+			select {
+			case <-ready[j.t.ID]:
+			case <-ctx.Done():
+				return
+			}
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			res := pipeline.RunPair(ctx, opts, j.t, j.sol)
@@ -368,13 +483,113 @@ func cmdRun(ctx context.Context, args []string) error {
 		}(j)
 	}
 	wg.Wait()
+	stopFuzz()
+	fuzzWG.Wait()
+
+	fuzzProofs := 0
+	if fuzzer != nil {
+		summary := map[string]any{}
+		for id, ch := range ready {
+			_ = ch
+			st := fuzzer.Status(id)
+			produced, accepted, proofs := st.Counts()
+			fuzzProofs += proofs
+			summary[strconv.Itoa(id)] = map[string]any{"produced": produced, "accepted": accepted, "proofs": proofs, "summary": st.Summary()}
+			log.Printf("fuzz %d: %s", id, st.Summary())
+		}
+		_ = writeJSON(filepath.Join(breakersDir, "fuzz-status.json"), summary)
+	}
 
 	// Gate is not safe to share mutable limits across goroutines in general;
 	// setting it once per run is fine because every task in this contest has the
 	// same limits.
-	log.Printf("done: proven %d, not proven %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d, lint=%v",
-		found, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted, *lint)
+	log.Printf("done: proven %d, not proven %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d, lint=%v, fuzz proofs during the run %d",
+		found, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted, *lint, fuzzProofs)
 	return nil
+}
+
+// cmdSpec synthesises (or re-validates) the task spec of one task.
+func cmdSpec(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("spec", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	taskID := fs.Int("task", 0, "problem id")
+	fresh := fs.Bool("fresh", false, "discard a cached spec and synthesise again")
+	useArbiter := fs.Bool("arbiter", true, "add an LLM reviewer after the mechanical floor")
+	out := fs.String("out", "", "spec directory, default <dir>/specs")
+	fs.Parse(args)
+	if *taskID <= 0 {
+		return fmt.Errorf("--task is required")
+	}
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	var task *model.Task
+	for i := range tasks {
+		if tasks[i].ID == *taskID {
+			task = &tasks[i]
+		}
+	}
+	if task == nil {
+		return fmt.Errorf("task %d not found", *taskID)
+	}
+	client, err := newLLM(filepath.Join(*dir, "budget.json"))
+	if err != nil {
+		return err
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
+		return err
+	}
+	sdir := filepath.Join(*dir, "specs")
+	if *out != "" {
+		sdir = *out
+	}
+	ss := &spec.Synth{LLM: client, Runner: local, Dir: sdir, Logf: log.Printf}
+	if *useArbiter {
+		ss.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+	}
+	if *fresh {
+		if err := os.Remove(ss.Path(task.ID)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	started := time.Now()
+	path, err := ss.Ensure(ctx, *task)
+	logSynth("spec", task.ID, ss.LastResult, time.Since(started), err)
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
+	return nil
+}
+
+// appendJSONL appends one record to a JSONL file, creating it as needed.
+func appendJSONL(path string, v any) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	f.Write(append(raw, '\n'))
+}
+
+func readClip(path string, n int) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if len(raw) > n {
+		return string(raw[:n]) + "…"
+	}
+	return string(raw)
 }
 
 func cmdChecker(ctx context.Context, args []string) error {
@@ -512,8 +727,9 @@ func cmdGate(ctx context.Context, args []string) error {
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
 	vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB,
-		CheckerFor: synth.Cached, ValidatorFor: vs.Cached, Validate: validator.Run}
+	ss := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
+	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB, CheckerFor: synth.Cached}
+	gate.ValidatorFor, gate.Validate = validatorChain(ss, vs)
 	var st *store.Store
 	if *keep {
 		if st, err = store.Open(filepath.Join(*dir, "breakers")); err != nil {
@@ -578,11 +794,22 @@ func cmdReport(args []string) error {
 			byTask[c.TaskID][c.Target] = c
 		}
 	}
-	total := 0
+	fuzzStatus := map[string]map[string]any{}
+	if raw, err := os.ReadFile(filepath.Join(breakersDir, "fuzz-status.json")); err == nil {
+		_ = json.Unmarshal(raw, &fuzzStatus)
+	}
+	total, totalFuzz := 0, 0
 	for id := 1; id <= 10; id++ {
 		m := byTask[id]
 		total += len(m)
-		fmt.Printf("task %2d: %d/5 proven", id, len(m))
+		nfuzz := 0
+		for _, c := range m {
+			if strings.HasPrefix(c.Strategy, "fuzz:") {
+				nfuzz++
+			}
+		}
+		totalFuzz += nfuzz
+		fmt.Printf("task %2d: %d/5 proven (%d by fuzzer)", id, len(m), nfuzz)
 		names := make([]string, 0, len(m))
 		for name := range m {
 			names = append(names, name)
@@ -595,9 +822,12 @@ func cmdReport(args []string) error {
 				fmt.Printf("(x%.1f)", c.Evidence.Margin)
 			}
 		}
+		if fs, ok := fuzzStatus[strconv.Itoa(id)]; ok {
+			fmt.Printf("  [fuzz: %v produced, %v reference-accepted, %v proofs in the last run]", fs["produced"], fs["accepted"], fs["proofs"])
+		}
 		fmt.Println()
 	}
-	fmt.Printf("total %d/50\n\n", total)
+	fmt.Printf("total %d/50, %d by the fuzzer, %d by model strategies (incl. cross-gate)\n\n", total, totalFuzz, total-totalFuzz)
 
 	// Contribution of each strategy and each diagnosed bug class, plus the
 	// cost of a proof. These are the numbers the error analysis is built on.
@@ -624,9 +854,17 @@ func cmdReport(args []string) error {
 			}
 		}
 	}
-	fmt.Println("proofs by strategy:")
+	fmt.Println("proofs by model strategy:")
 	for _, k := range sortedKeys(byStrategy) {
-		fmt.Printf("  %-22s %d\n", k, byStrategy[k])
+		if !strings.HasPrefix(k, "fuzz:") {
+			fmt.Printf("  %-22s %d\n", k, byStrategy[k])
+		}
+	}
+	fmt.Println("proofs by fuzzer profile:")
+	for _, k := range sortedKeys(byStrategy) {
+		if strings.HasPrefix(k, "fuzz:") {
+			fmt.Printf("  %-22s %d\n", strings.TrimPrefix(k, "fuzz:"), byStrategy[k])
+		}
 	}
 	fmt.Println("proofs by diagnosed bug class:")
 	for _, k := range sortedKeys(byClass) {
@@ -639,10 +877,31 @@ func cmdReport(args []string) error {
 		}
 	}
 	if proofs > 0 {
-		fmt.Printf("cost per proof: %d in / %d out tokens, %.0fs wall (pairs with recorded usage)\n",
+		fmt.Printf("cost per proof: %d in / %d out tokens, %.0fs wall (pairs with recorded usage; fuzz and cross proofs cost 0 tokens)\n",
 			tokIn/int64(proofs), tokOut/int64(proofs), float64(elapsed)/1000/float64(proofs))
 	}
+	if model := proofs - totalFuzz; model > 0 {
+		fmt.Printf("cost per model proof: %d in / %d out tokens\n", tokIn/int64(model), tokOut/int64(model))
+	}
 	return nil
+}
+
+// validatorChain prefers a cached task spec over a cached plain validator and
+// dispatches Validate by the directory the file lives in.
+func validatorChain(ss *spec.Synth, vs *validator.Synth) (func(model.Task) string, func(context.Context, string, string) (bool, string, error)) {
+	pick := func(t model.Task) string {
+		if p := ss.Cached(t); p != "" {
+			return p
+		}
+		return vs.Cached(t)
+	}
+	run := func(ctx context.Context, path, input string) (bool, string, error) {
+		if filepath.Dir(path) == filepath.Clean(ss.Dir) {
+			return spec.Validate(ctx, path, input)
+		}
+		return validator.Run(ctx, path, input)
+	}
+	return pick, run
 }
 
 func sortedKeys(m map[string]int) []string {
@@ -806,10 +1065,10 @@ func cmdRecheck(ctx context.Context, args []string) error {
 		gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: t.Limits.MaxInputB, CheckerFor: synth.Cached}
 		if *useValidators {
 			vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
-			gate.ValidatorFor = vs.Cached
-			gate.Validate = validator.Run
-			if vs.Cached(t) == "" {
-				log.Printf("task %d: no cached validator", t.ID)
+			ss := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
+			gate.ValidatorFor, gate.Validate = validatorChain(ss, vs)
+			if gate.ValidatorFor(t) == "" {
+				log.Printf("task %d: no cached spec or validator", t.ID)
 			}
 		}
 		wrong := map[string]model.Solution{}

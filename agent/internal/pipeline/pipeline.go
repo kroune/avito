@@ -26,6 +26,8 @@ import (
 	"hackagent/internal/model"
 	"hackagent/internal/prompts"
 	"hackagent/internal/runner"
+	"hackagent/internal/sched"
+	"hackagent/internal/spec"
 	"hackagent/internal/store"
 	"hackagent/internal/verify"
 )
@@ -64,7 +66,29 @@ type Options struct {
 	// NoCrossGate switches off trying every reference-accepted candidate
 	// against the task's other wrong solutions (ablation).
 	NoCrossGate bool
-	Logf        func(format string, args ...any)
+	// Sched, when set, is acquired at model priority around every gate check
+	// issued for a model-produced input, so that the fuzzer's checks never
+	// delay them.
+	Sched *sched.Scheduler
+	// SpecFor returns the task's spec path, or "" when none exists. The spec
+	// and speclib are seeded into the model's workspace so it can validate
+	// its own cases and build generators on speclib.
+	SpecFor func(t model.Task) string
+	// FuzzStatus, when set, returns the fuzzer's snapshot for the attack
+	// prompt of one pair; nil means no fuzzer ran.
+	FuzzStatus func(t model.Task, target model.Solution) *prompts.FuzzStatus
+	Logf       func(format string, args ...any)
+}
+
+// gateCheck runs one gate check at model priority.
+func (o *Options) gateCheck(ctx context.Context, t model.Task, target model.Solution, inputPath, strategy, workDir string) (verify.Result, error) {
+	if o.Sched != nil {
+		if err := o.Sched.Acquire(ctx, sched.Model); err != nil {
+			return verify.Result{}, err
+		}
+		defer o.Sched.Release(sched.Model)
+	}
+	return o.Gate.Check(ctx, t, target, inputPath, strategy, workDir)
 }
 
 func (o *Options) logf(format string, args ...any) {
@@ -249,6 +273,17 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 	if err := seedWorkspace(t, target, ws); err != nil {
 		return model.Candidate{}, false, 0, 0, usage, err
 	}
+	if o.SpecFor != nil {
+		if sp := o.SpecFor(t); sp != "" {
+			if err := seedSpec(sp, ws); err != nil {
+				return model.Candidate{}, false, 0, 0, usage, err
+			}
+		}
+	}
+	var fz *prompts.FuzzStatus
+	if o.FuzzStatus != nil {
+		fz = o.FuzzStatus(t, target)
+	}
 	// The harness owns the verification loop, so the scratch directory only
 	// keeps artifacts the model itself wrote.
 	loop := &agent.Loop{
@@ -261,7 +296,7 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 		Log:            o.Logf,
 		Hook:           agent.TranscriptHook(filepath.Join(dir, "transcript.jsonl")),
 	}
-	sess := agent.NewSession(loop, prompts.System(), prompts.Attack(t, target, st))
+	sess := agent.NewSession(loop, prompts.System(), prompts.AttackWith(t, target, st, fz))
 
 	ev, err := sess.Step(ctx)
 	usage.InputTokens += ev.Usage.InputTokens
@@ -322,7 +357,9 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 	// falls back to being used as a case.
 	var inputs []string
 	var genErr string
+	kind := "literal"
 	if strings.HasSuffix(artifact, ".py") {
+		kind = "generator"
 		// Python is always a generator. A generator that produces nothing is a
 		// failed attempt, never a literal case: its source would be fed to the
 		// reference as input, and a lenient reader turns that into a false hack.
@@ -356,11 +393,12 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 			continue
 		}
 
-		ver, err := o.Gate.Check(ctx, t, target, in, st.Name, ws.Root)
+		ver, err := o.gateCheck(ctx, t, target, in, st.Name, ws.Root)
 		if err != nil {
 			reports = append(reports, prompts.AttemptReport{Artifact: fmt.Sprintf("%s#%d", filepath.Base(in), i), Strategy: st.Name, Rejected: "gate error: " + err.Error()})
 			continue
 		}
+		ver.Candidate.Artifact = kind
 		// The input exists now and the reference has already run on it; every
 		// other wrong solution of the task gets the same bytes for free. The
 		// winning input is persisted first because the cross pass reuses the
@@ -452,12 +490,13 @@ func (o *Options) crossGate(ctx context.Context, t model.Task, origin model.Solu
 		if err := o.Gate.Runner.Prepare(ctx, other); err != nil {
 			continue
 		}
-		ver, err := o.Gate.Check(ctx, t, other, inputPath, "cross:"+st.Name, workDir)
+		ver, err := o.gateCheck(ctx, t, other, inputPath, "cross:"+st.Name, workDir)
 		if err != nil || !ver.Accepted {
 			continue
 		}
 		cand := o.persistInput(t, other, ver.Candidate)
 		cand.Strategy = "cross:" + st.Name
+		cand.Artifact = "cross"
 		cand.Accepted = true
 		cand.Hypothesis = "input produced while attacking " + origin.Name
 		cand.CreatedAt = time.Now()
@@ -553,6 +592,25 @@ func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) err
 	return nil
 }
 
+// seedSpec copies the task spec and speclib into the workspace, so the model
+// can run python3 spec.py validate on its own cases and import speclib.
+func seedSpec(specPath string, ws *agent.Workspace) error {
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		return err
+	}
+	for name, body := range map[string][]byte{"spec.py": raw, spec.SpecLibName: []byte(spec.SpecLib)} {
+		path, err := ws.Resolve(name)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, body, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // sampleGenerator runs a generator for a range of seeds and returns the produced
 // input files. One LLM answer therefore yields many independent candidates,
 // which is what keeps the token cost per pair constant.
@@ -625,6 +683,7 @@ func harvestArtifact(root string, kind prompts.ArtifactKind) string {
 		"correct.py": true, "correct.cpp": true, "correct.sh": true, "correct.bin": true,
 		"target.py": true, "target.cpp": true, "target.sh": true, "target.bin": true,
 		"statement.md": true, "transcript.jsonl": true,
+		"spec.py": true, spec.SpecLibName: true,
 	}
 	var bestGen, bestCase string
 	var genTime, caseTime time.Time
