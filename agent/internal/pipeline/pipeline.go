@@ -25,20 +25,26 @@ import (
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/prompts"
+	"hackagent/internal/runner"
 	"hackagent/internal/store"
 	"hackagent/internal/verify"
 )
 
 // Options configures a pipeline run.
 type Options struct {
-	WorkDir       string
-	Gate          *verify.Gate
-	Store         *store.Store
-	LLM           *llm.Client
-	NoTriage      bool // skip the diagnosis request (ablation)
-	MaxSeeds      int  // generator samples per verification round
-	Rounds        int  // feedback rounds per strategy
-	MaxStrategies int  // strategies tried per pair
+	WorkDir  string
+	Gate     *verify.Gate
+	Store    *store.Store
+	LLM      *llm.Client
+	NoTriage bool // skip the diagnosis request (ablation)
+	// PairTokens caps the model input tokens spent on one pair. Zero means
+	// unlimited. Misses are what blow a quota: a pair that resists costs five
+	// to ten times a pair that falls, so the cap is what makes a full pass over
+	// every pair affordable before the leftovers get the remaining budget.
+	PairTokens    int
+	MaxSeeds      int // generator samples per verification round
+	Rounds        int // feedback rounds per strategy
+	MaxStrategies int // strategies tried per pair
 	PairBudget    time.Duration
 	GenTimeout    time.Duration
 	Logf          func(format string, args ...any)
@@ -88,6 +94,16 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	ctx, cancel := context.WithTimeout(ctx, o.PairBudget)
 	defer cancel()
 
+	// Both programs must build before a single model token is spent: a CE
+	// here is an environment problem (the judge accepted both), not a hack.
+	for _, sol := range []model.Solution{t.Correct, target} {
+		if err := o.Gate.Runner.Prepare(ctx, sol); err != nil {
+			res.Err = fmt.Errorf("%s does not build here: %w", sol.Name, err)
+			o.logf("[%d-%s] %v", t.ID, shortName(t.ID, target.Name), res.Err)
+			return res
+		}
+	}
+
 	triage := o.triage(ctx, t, target)
 	plan := planStrategies(t, target, triage)
 	if len(plan) > o.MaxStrategies {
@@ -101,8 +117,17 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			res.Err = ctx.Err()
 			return res
 		}
+		if o.PairTokens > 0 && res.InTokens >= o.PairTokens {
+			o.logf("[%d-%s] token budget spent (%d >= %d), %d strategies left untried",
+				t.ID, shortName(t.ID, target.Name), res.InTokens, o.PairTokens, len(plan)-i)
+			break
+		}
 		o.logf("[%d-%s] strategy %s", t.ID, shortName(t.ID, target.Name), st.Name)
-		out := o.runStrategy(ctx, t, target, st)
+		remaining := 0
+		if o.PairTokens > 0 {
+			remaining = o.PairTokens - res.InTokens
+		}
+		out := o.runStrategy(ctx, t, target, st, remaining)
 		cand, ok, attempts, rounds, err := out.cand, out.found, out.attempts, out.rounds, out.err
 		res.Attempts += attempts
 		res.Rounds += rounds
@@ -162,12 +187,12 @@ type strategyOutcome struct {
 	err      error
 }
 
-func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy) strategyOutcome {
-	cand, found, attempts, rounds, usage, err := o.runStrategyInner(ctx, t, target, st)
+func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, tokenCap int) strategyOutcome {
+	cand, found, attempts, rounds, usage, err := o.runStrategyInner(ctx, t, target, st, tokenCap)
 	return strategyOutcome{cand: cand, found: found, attempts: attempts, rounds: rounds, usage: usage, err: err}
 }
 
-func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy) (model.Candidate, bool, int, int, llm.Usage, error) {
+func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, tokenCap int) (model.Candidate, bool, int, int, llm.Usage, error) {
 	dir := filepath.Join(o.WorkDir, fmt.Sprintf("%d-%s", t.ID, shortName(t.ID, target.Name)), st.Name)
 	var usage llm.Usage
 	ws, err := agent.NewWorkspace(dir)
@@ -185,6 +210,7 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 		MaxTurns:       7,
 		MaxWall:        4 * time.Minute,
 		MaxResultChars: 3500,
+		MaxInputTokens: tokenCap,
 		Log:            o.Logf,
 		Hook:           transcriptHook(filepath.Join(dir, "transcript.jsonl")),
 	}
@@ -206,6 +232,10 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 			return model.Candidate{}, false, attempts, rounds, usage, err
 		}
 		if rounds >= o.Rounds {
+			break
+		}
+		if tokenCap > 0 && usage.InputTokens >= tokenCap {
+			o.logf("[%d-%s] %s: no feedback round, token cap reached (%d)", t.ID, shortName(t.ID, target.Name), st.Name, usage.InputTokens)
 			break
 		}
 		notes := ev.Notes
@@ -370,7 +400,7 @@ func launcher(base, lang string) string {
 		return "#!/bin/sh\n" +
 			"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
 			"if [ ! -x \"$d/" + base + ".bin\" ] || [ \"$d/" + base + ".cpp\" -nt \"$d/" + base + ".bin\" ]; then\n" +
-			"  g++ -O2 -std=c++17 -o \"$d/" + base + ".bin\" \"$d/" + base + ".cpp\" || exit 97\n" +
+			"  g++ " + strings.Join(runner.CompileFlags("$d/"+base+".bin", "$d/"+base+".cpp"), " ") + " || exit 97\n" +
 			"fi\n" +
 			"exec \"$d/" + base + ".bin\" \"$@\"\n"
 	}

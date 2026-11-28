@@ -183,6 +183,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	rounds := fs.Int("rounds", 2, "verification rounds per strategy")
 	maxStrategies := fs.Int("max-strategies", 4, "strategies tried per pair")
 	budget := fs.Duration("pair-budget", 12*time.Minute, "wall clock per pair")
+	pairTokens := fs.Int("pair-tokens", 0, "model input tokens per pair, 0 means unlimited")
 	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest")
 	fs.Parse(args)
 
@@ -222,6 +223,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		Rounds:        *rounds,
 		MaxStrategies: *maxStrategies,
 		PairBudget:    *budget,
+		PairTokens:    *pairTokens,
 		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
 	}
 

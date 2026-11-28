@@ -68,10 +68,28 @@ func extOf(lang string) string {
 // cannot anchor a checker, so that is an error rather than a skipped case.
 func (s *Synth) referenceOutputs(ctx context.Context, t model.Task, ws *agent.Workspace) ([]string, error) {
 	refs := make([]string, 0, len(t.Samples))
-	for i := range t.Samples {
-		in, err := ws.Resolve(fmt.Sprintf("samples/%d.in", i+1))
+	tmp := ""
+	if ws == nil {
+		d, err := os.MkdirTemp("", "checker-refs-")
 		if err != nil {
 			return nil, err
+		}
+		defer os.RemoveAll(d)
+		tmp = d
+	}
+	for i, sm := range t.Samples {
+		var in string
+		if ws != nil {
+			p, err := ws.Resolve(fmt.Sprintf("samples/%d.in", i+1))
+			if err != nil {
+				return nil, err
+			}
+			in = p
+		} else {
+			in = filepath.Join(tmp, fmt.Sprintf("%d.in", i+1))
+			if err := os.WriteFile(in, []byte(withNewline(sm.Input)), 0o644); err != nil {
+				return nil, err
+			}
 		}
 		res, err := s.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: in, Limits: t.Limits, Repeats: 1})
 		if err != nil {

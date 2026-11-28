@@ -51,9 +51,9 @@ func TestGateAcceptsTimeoutOnlyAboveMargin(t *testing.T) {
 	in := writeInput(t, dir, "1 2\n")
 
 	for _, tc := range []struct {
-		name      string
-		cpu       int64
-		accepted  bool
+		name           string
+		cpu            int64
+		accepted       bool
 		mentionsMargin bool
 	}{
 		{"clear timeout", 6000, true, false},

@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"hackagent/internal/checker"
 	"hackagent/internal/fetch"
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
@@ -38,6 +40,18 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Same answer modes and same checkers as the full system, so the two
+	// numbers differ only in what the model is asked to do.
+	if raw, err := os.ReadFile(filepath.Join(*dir, "answer-modes.json")); err == nil {
+		modes := map[int]string{}
+		if json.Unmarshal(raw, &modes) == nil {
+			for i := range tasks {
+				if m, ok := modes[tasks[i].ID]; ok {
+					tasks[i].AnswerMode = model.AnswerMode(m)
+				}
+			}
+		}
+	}
 	cfg := llm.FromEnv()
 	if cfg.APIKey == "" {
 		log.Fatalf("no api key for profile %s", cfg.Name)
@@ -48,7 +62,8 @@ func main() {
 		log.Fatal(err)
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), os.TempDir())
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4}
+	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
+	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, CheckerFor: synth.Cached}
 
 	sel := map[int]bool{}
 	for _, p := range strings.Split(*taskIDs, ",") {

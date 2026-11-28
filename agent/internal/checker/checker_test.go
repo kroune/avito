@@ -277,7 +277,8 @@ func TestRunTimeout(t *testing.T) {
 }
 
 func TestEnsureSkipsUniqueAndUsesCache(t *testing.T) {
-	s := &Synth{Dir: t.TempDir()}
+	requirePython(t)
+	s := &Synth{Dir: t.TempDir(), Runner: &fakeRunner{out: reversedRef}}
 	task := toyTask()
 	task.AnswerMode = model.AnswerUnique
 	if p, err := s.Ensure(context.Background(), task); p != "" || err != nil {
@@ -294,6 +295,16 @@ func TestEnsureSkipsUniqueAndUsesCache(t *testing.T) {
 	}
 	if s.Cached(task) != cached {
 		t.Fatal("Cached must see the file")
+	}
+
+	// A cached checker that no longer passes validation is quarantined, not
+	// used: here the permissive one that accepts everything.
+	writeScript(t, s.Dir, "42.py", permissiveChecker)
+	if _, err := s.Ensure(context.Background(), task); err == nil {
+		t.Fatal("a cached checker that fails validation must not be returned")
+	}
+	if _, err := os.Stat(cached + ".rejected"); err != nil {
+		t.Fatal("the failing checker must be moved aside")
 	}
 }
 

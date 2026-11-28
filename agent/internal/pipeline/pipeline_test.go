@@ -261,3 +261,30 @@ func TestParseTriage(t *testing.T) {
 		t.Fatal("garbage must not parse")
 	}
 }
+
+func TestPairTokenCapStopsFurtherStrategies(t *testing.T) {
+	dir := t.TempDir()
+	// Every reply is a write that never finishes and never hits, so without a
+	// cap the pair would walk through all planned strategies.
+	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(3, 4)\\n\"}}\n```"
+	srv, calls := scriptedLLM(t, []string{write})
+	task := testTask()
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictOK, Stdout: "1"},
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+	opts.MaxStrategies = 4
+	opts.Rounds = 2
+	opts.PairTokens = 250 // the stub reports 100 input tokens per call
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if res.Found {
+		t.Fatal("nothing can be proven here")
+	}
+	if got := atomic.LoadInt64(calls); got > 6 {
+		t.Fatalf("token cap ignored: %d model calls", got)
+	}
+	if res.InTokens < 250 {
+		t.Fatalf("usage not accounted: %d", res.InTokens)
+	}
+}

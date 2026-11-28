@@ -97,13 +97,22 @@ func (l *Local) binary(ctx context.Context, sol model.Solution) (string, error) 
 	if err := os.WriteFile(src, []byte(sol.Source), 0o644); err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(ctx, "g++", "-O2", "-std=c++17", "-o", out, src)
+	cmd := exec.CommandContext(ctx, "g++", CompileFlags(out, src)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("compile %s: %v: %s", sol.Name, err, truncate(stderr.String(), 2000))
 	}
 	return out, nil
+}
+
+// CompileFlags is the g++ command line used for every C++ solution. The judge
+// runs GNU g++ on Linux, where a narrowing conversion of a non-constant inside
+// braces is only a warning; Apple's clang masquerading as g++ makes it an
+// error, so the warning is disabled explicitly or a solution that compiles on
+// the judge would be a CE here.
+func CompileFlags(out, src string) []string {
+	return []string{"-O2", "-std=c++17", "-Wno-narrowing", "-Wno-c++11-narrowing", "-o", out, src}
 }
 
 // Run executes the solution `Repeats` times and keeps the cheapest run, which

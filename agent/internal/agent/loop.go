@@ -32,6 +32,10 @@ type Loop struct {
 	MaxTurns       int           // tool turns per Step, default 10
 	MaxWall        time.Duration // wall clock per Step, default 6 minutes
 	MaxResultChars int           // truncation of tool output, default 6000
+	// MaxInputTokens stops a Step once the session has consumed this many
+	// input tokens in total; zero means unlimited. Near the cap the model is
+	// told to finish so the work done so far is not lost.
+	MaxInputTokens int
 	Log            func(format string, args ...any)
 	// Hook receives every message of the conversation, which is how a run stays
 	// auditable after the fact.
@@ -52,7 +56,11 @@ type Event struct {
 type Session struct {
 	l    *Loop
 	msgs []llm.Message
+	used llm.Usage
 }
+
+// Usage reports the tokens consumed by the session so far.
+func (s *Session) Usage() llm.Usage { return s.used }
 
 // NewSession starts a conversation with a system prompt and a first user turn.
 func NewSession(l *Loop, system, first string) *Session {
@@ -98,13 +106,19 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 		if time.Now().After(deadline) {
 			return ev, fmt.Errorf("agent: wall clock exhausted after %d turns", turn)
 		}
+		if s.l.MaxInputTokens > 0 && s.used.InputTokens >= s.l.MaxInputTokens && turn > 0 {
+			ev.Err = fmt.Sprintf("token cap reached after %d turns", turn)
+			return ev, nil
+		}
 		resp, err := s.l.LLM.Complete(ctx, s.msgs)
 		if err != nil {
 			return ev, err
 		}
-		ev.Turns += turn + 1
+		ev.Turns++
 		ev.Usage.InputTokens += resp.Usage.InputTokens
 		ev.Usage.OutputTokens += resp.Usage.OutputTokens
+		s.used.InputTokens += resp.Usage.InputTokens
+		s.used.OutputTokens += resp.Usage.OutputTokens
 		s.msgs = append(s.msgs, llm.Message{Role: "assistant", Content: resp.Content})
 		s.l.hook("assistant", resp.Content)
 		s.logf("assistant turn %d: %d bytes out", turn, len(resp.Content))
@@ -128,7 +142,8 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 			}
 			results = append(results, fmt.Sprintf("[%s] %s", c.Tool, truncate(out, s.l.MaxResultChars)))
 		}
-		rendered := renderResults(results, turn+1, s.l.MaxTurns)
+		nearCap := s.l.MaxInputTokens > 0 && s.used.InputTokens >= s.l.MaxInputTokens*4/5
+		rendered := renderResults(results, turn+1, s.l.MaxTurns, nearCap)
 		s.msgs = append(s.msgs, llm.Message{Role: "user", Content: rendered})
 		s.l.hook("result", rendered)
 	}
@@ -278,7 +293,7 @@ func balanceBraces(s string) string {
 	return s
 }
 
-func renderResults(results []string, used, max int) string {
+func renderResults(results []string, used, max int, lastTurn bool) string {
 	var b strings.Builder
 	b.WriteString("Results of your tool calls:\n\n")
 	for _, r := range results {
@@ -288,7 +303,7 @@ func renderResults(results []string, used, max int) string {
 	}
 	left := max - used
 	switch {
-	case left <= 1:
+	case left <= 1 || lastTurn:
 		b.WriteString("This is your last turn: call finish now with the best artifact you have, even if it is not verified.")
 	case left == 2:
 		b.WriteString("Two turns left. Finish on the next turn unless one more check is essential.")

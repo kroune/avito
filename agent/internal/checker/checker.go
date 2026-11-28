@@ -87,17 +87,30 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 	if !NeedsChecker(t) {
 		return "", nil
 	}
-	if p := s.Cached(t); p != "" {
-		return p, nil
-	}
-	if s.LLM == nil {
-		return "", errors.New("checker: no LLM client")
-	}
 	if s.Runner == nil {
 		return "", errors.New("checker: no runner")
 	}
 	if len(t.Samples) == 0 {
 		return "", fmt.Errorf("checker: task %d has no samples to validate against", t.ID)
+	}
+	if p := s.Cached(t); p != "" {
+		// A cached checker is re-validated on every start: the rules may have
+		// tightened since it was written, and a checker that fails them is
+		// worse than none because it can manufacture proofs.
+		refs, err := s.referenceOutputs(ctx, t, nil)
+		if err != nil {
+			return "", err
+		}
+		if err := validate(ctx, t, refs, p); err != nil {
+			bad := p + ".rejected"
+			_ = os.Rename(p, bad)
+			s.logf("checker: cached checker for task %d failed validation (%v), moved to %s", t.ID, err, bad)
+		} else {
+			return p, nil
+		}
+	}
+	if s.LLM == nil {
+		return "", errors.New("checker: no LLM client")
 	}
 
 	wsDir := filepath.Join(s.Dir, "work", strconv.Itoa(t.ID))

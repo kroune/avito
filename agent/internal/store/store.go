@@ -19,7 +19,7 @@ import (
 
 // Store writes JSONL records under one directory.
 type Store struct {
-	Dir string
+	Dir  string
 	seen map[string]bool
 }
 
