@@ -170,12 +170,21 @@ func (c *Client) Complete(ctx context.Context, msgs []Message) (Response, error)
 		return Response{}, err
 	}
 	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
+	for attempt := 0; attempt < 8; attempt++ {
 		if attempt > 0 {
+			// A 5xx is transient and retried quickly; a 429 means the server-side
+			// hourly window is full, and only waiting it out helps. The governor
+			// paces below the published quota, so a 429 should be rare; when one
+			// arrives anyway the wait is long enough for the window to move.
+			wait := time.Duration(1<<attempt) * time.Second
+			var se *statusError
+			if errors.As(lastErr, &se) && se.Code == 429 {
+				wait = 90 * time.Second
+			}
 			select {
 			case <-ctx.Done():
 				return Response{}, ctx.Err()
-			case <-time.After(time.Duration(1<<attempt) * time.Second):
+			case <-time.After(wait):
 			}
 		}
 		resp, err := c.post(ctx, payload)
