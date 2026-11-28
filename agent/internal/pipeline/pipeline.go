@@ -631,7 +631,7 @@ func planStrategies(t model.Task, target model.Solution, triage prompts.Triage) 
 		names = append(names, "gen_tl_worstcase")
 	case "boundary", "missing_case", "hardcoded_limit":
 		names = append(names, "gen_boundary", "gen_exhaustive_small")
-	case "overflow":
+	case "overflow", "hash_collision", "environment":
 		names = append(names, "gen_extremes")
 	case "precision", "io_format", "uninitialized":
 		names = append(names, "case_handcrafted")

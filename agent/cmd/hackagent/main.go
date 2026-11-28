@@ -380,6 +380,8 @@ func cmdGate(ctx context.Context, args []string) error {
 	taskID := fs.Int("task", 1, "problem id")
 	solution := fs.String("solution", "1-1", "solution name, e.g. 1-1")
 	input := fs.String("input", "", "input file to check")
+	strategy := fs.String("strategy", "manual", "strategy label stored with the record")
+	keep := fs.Bool("keep", false, "append the result to the store (accepted or not)")
 	fs.Parse(args)
 	if *input == "" {
 		return fmt.Errorf("--input is required")
@@ -387,6 +389,13 @@ func cmdGate(ctx context.Context, args []string) error {
 	tasks, err := fetch.LoadManifest(*dir)
 	if err != nil {
 		return err
+	}
+	if modes, err := readModes(filepath.Join(*dir, "answer-modes.json")); err == nil {
+		for i := range tasks {
+			if m, ok := modes[tasks[i].ID]; ok {
+				tasks[i].AnswerMode = model.AnswerMode(m)
+			}
+		}
 	}
 	var task *model.Task
 	for i := range tasks {
@@ -408,13 +417,37 @@ func cmdGate(ctx context.Context, args []string) error {
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB}
-	res, err := gate.Check(ctx, *task, *target, *input, "manual", filepath.Join(*dir, "tmp"))
+	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
+	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB, CheckerFor: synth.Cached}
+	res, err := gate.Check(ctx, *task, *target, *input, *strategy, filepath.Join(*dir, "tmp"))
 	if err != nil {
 		return err
 	}
 	log.Printf("accepted=%v reason=%q evidence=%+v notes=%s", res.Accepted, res.Reason, res.Candidate.Evidence, res.Candidate.Notes)
-	return nil
+	if !*keep {
+		return nil
+	}
+	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	if err != nil {
+		return err
+	}
+	c := res.Candidate
+	c.Accepted = res.Accepted
+	c.Reject = res.Reason
+	c.CreatedAt = time.Now()
+	c.Hypothesis = "hand-made input gated with the same rules as the pipeline"
+	keepDir := filepath.Join(st.Dir, "inputs")
+	os.MkdirAll(keepDir, 0o755)
+	dst := filepath.Join(keepDir, c.Target+"-"+c.InputSHA+".in")
+	raw, err := os.ReadFile(c.InputPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(dst, raw, 0o644); err != nil {
+		return err
+	}
+	c.InputPath = dst
+	return st.Append(c)
 }
 
 func cmdReport(args []string) error {

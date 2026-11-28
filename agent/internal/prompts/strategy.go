@@ -63,6 +63,7 @@ Keep the input small, 1 to 50 elements and coordinates within a few units, so on
 - products and counters that exceed 2^63 where the statement allows it, plus the case where the final answer fits but an intermediate product does not.
 - the degenerate extremes: a single element, a single edge, a 1x1 grid, a length-1 string, an empty multiset if the format permits it.
 - values that sit exactly on a promise boundary, such as a checksum of 0, a bounding box of zero width, or every element equal to the maximum.
+- the largest fully random input the constraints allow, as one seed after the structured ones: a hash with a small or single modulus, a birthday-sized set, or an interpreter limit (Python refuses to parse an integer above 4300 digits unless the program raises the limit) only shows at maximal size with random content.
 If the target uses int, long long, MOD arithmetic or bit masks, put the overflow into the input instead of reasoning about whether it happens. Several separate invocations that each isolate one axis beat one input where everything is maximal.`,
 	},
 	{

@@ -29,6 +29,8 @@ var BugClasses = []string{
 	"io_format",       // misreads input shape, wrong output shape
 	"uninitialized",   // relies on a default that is not guaranteed
 	"hardcoded_limit", // an array or loop bound smaller than the constraints
+	"hash_collision",  // a hash with a small modulus or a single modulus; big random input finds the birthday
+	"environment",     // relies on a runtime default the judge does not have (Python int/str digit limit, recursion limit, locale)
 	"unknown",
 }
 
@@ -51,6 +53,7 @@ func TriagePrompt(t model.Task, target model.Solution) []string {
 		fmt.Fprintf(&b, "- %s: %s\n", s.Name, s.WhenToUse)
 	}
 	b.WriteString("\nBug classes (use one): " + strings.Join(BugClasses, ", ") + "\n\n")
+	b.WriteString("Compare what the correct solution does defensively with what the wrong one skips: a sys.set_int_max_str_digits call, a raised recursion limit, a 64-bit type, a second hash modulus. Something the author needed and the wrong solution lacks is the bug more often than any subtle formula. A hash modulo a number below 10^9 collides on a maximal random input; say so and ask for the largest random input the constraints allow.\n\n")
 	b.WriteString("Reply with exactly this JSON shape:\n")
 	b.WriteString(`{"bug_class":"...","hypothesis":"one sentence","strategies":["name1","name2","name3"],"confidence":"low|medium|high"}`)
 	return []string{system, b.String()}
