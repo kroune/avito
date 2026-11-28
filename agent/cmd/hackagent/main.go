@@ -195,6 +195,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	budget := fs.Duration("pair-budget", 12*time.Minute, "wall clock per pair")
 	pairTokens := fs.Int("pair-tokens", 0, "model input tokens per pair, 0 means unlimited")
 	hints := fs.Bool("hints", false, "show compiler diagnostics of the target to the model")
+	lint := fs.Bool("lint", false, "fixed-buffer table in prompts and ASan/UBSan evidence in feedback")
 	useValidators := fs.Bool("validators", true, "synthesise an input validator per task and reject inputs it refuses")
 	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer to checker and validator synthesis")
 	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest")
@@ -243,6 +244,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		PairBudget:    *budget,
 		PairTokens:    *pairTokens,
 		Hints:         *hints,
+		Lint:          *lint,
 		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
 	}
 
@@ -366,8 +368,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	// Gate is not safe to share mutable limits across goroutines in general;
 	// setting it once per run is fine because every task in this contest has the
 	// same limits.
-	log.Printf("done: proven %d, not proven %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d",
-		found, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted)
+	log.Printf("done: proven %d, not proven %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d, lint=%v",
+		found, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted, *lint)
 	return nil
 }
 

@@ -20,6 +20,10 @@ type AttemptReport struct {
 	StdoutDiff    string
 	StderrTail    string
 	Rejected      string
+	// Sanitizer holds what ASan/UBSan reported when the target ran on this
+	// input under instrumentation: undefined behaviour that the judge's plain
+	// build turns into a wrong answer or a crash only sometimes.
+	Sanitizer string
 }
 
 // Feedback returns the message that follows a round of local verification. It
@@ -52,6 +56,14 @@ func Feedback(round int, attempts []AttemptReport, notes string) string {
 		}
 		if s := oneLine(a.StderrTail, 300); s != "" {
 			fmt.Fprintf(&b, "   stderr tail: %s\n", s)
+		}
+		if s := strings.TrimSpace(a.Sanitizer); s != "" {
+			b.WriteString("   sanitizer (ASan/UBSan) on this input, not a verdict but the bug's address:\n")
+			for _, ln := range strings.Split(truncate(s, 1200), "\n") {
+				if ln = strings.TrimSpace(ln); ln != "" {
+					fmt.Fprintf(&b, "     %s\n", ln)
+				}
+			}
 		}
 		b.WriteString("\n")
 	}

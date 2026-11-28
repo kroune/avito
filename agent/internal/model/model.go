@@ -30,6 +30,9 @@ type Solution struct {
 	// Diagnostics holds compiler warnings for the source when the run asked
 	// for them (opt-in hints for the model). Never persisted.
 	Diagnostics string `json:"-"`
+	// SanitizerOnSamples holds ASan/UBSan findings from running the solution
+	// on the published samples, when the run asked for them. Never persisted.
+	SanitizerOnSamples string `json:"-"`
 }
 
 // Task is one problem of the contest with everything the platform publishes.

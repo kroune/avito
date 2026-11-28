@@ -155,3 +155,26 @@ func TestMemoryLimitFromPeakRSS(t *testing.T) {
 		t.Fatalf("want OK under a 512 MiB limit, got %s (%s)", res.Verdict, res.Stderr)
 	}
 }
+
+func TestSanitizeReportsOverflowAndBounds(t *testing.T) {
+	sol, input := setup(t, "s.cpp", "#include <iostream>\nint a[10];\nint main(){int n;std::cin>>n;int s=1;for(int i=0;i<n;i++)s*=1000003;a[n]=s;std::cout<<a[n];}\n")
+	if err := os.WriteFile(input, []byte("12\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newRunner(t)
+	rep, err := r.Sanitize(context.Background(), sol, input, 0)
+	if err != nil {
+		t.Skipf("sanitizers unavailable: %v", err)
+	}
+	if !strings.Contains(rep, "signed integer overflow") || !strings.Contains(rep, "out of bounds") {
+		t.Fatalf("report lacks the two findings:\n%s", rep)
+	}
+	if strings.Contains(rep, r.BinDir) {
+		t.Fatalf("cache path leaked into the report:\n%s", rep)
+	}
+	sol2, input2 := setup(t, "ok.cpp", "#include <iostream>\nint main(){int n;std::cin>>n;std::cout<<n+1;}\n")
+	rep, err = r.Sanitize(context.Background(), sol2, input2, 0)
+	if err != nil || rep != "" {
+		t.Fatalf("clean program must give an empty report, got %q %v", rep, err)
+	}
+}

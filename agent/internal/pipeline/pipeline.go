@@ -40,6 +40,14 @@ type Options struct {
 	// Hints feeds compiler diagnostics of the target (g++ -Wall -Wextra) to
 	// the triage and attack prompts. Opt-in so the effect can be measured.
 	Hints bool
+	// Lint adds the mechanical lints: the fixed-buffer table in the prompts,
+	// a sanitizer run of the target on the samples before triage, and a
+	// sanitizer run on every candidate that did not break the target, whose
+	// findings go into the feedback round. Opt-in so the effect can be
+	// measured.
+	Lint bool
+	// MaxSanitizedPerRound caps the sanitizer runs per verification round.
+	MaxSanitizedPerRound int
 	// PairTokens caps the model input tokens spent on one pair. Zero means
 	// unlimited. Misses are what blow a quota: a pair that resists costs five
 	// to ten times a pair that falls, so the cap is what makes a full pass over
@@ -88,6 +96,7 @@ type PairResult struct {
 	InTokens  int
 	OutTokens int
 	Hints     bool // compiler diagnostics were non-empty and shown to the model
+	Lint      bool // buffer table and sanitizer evidence were enabled
 	Err       error
 }
 
@@ -117,6 +126,13 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			target.Diagnostics = diag
 			res.Hints = len(diag) > 0
 		}
+	}
+	if o.Lint {
+		target.SanitizerOnSamples = o.sanitizeSamples(ctx, t, target)
+		if target.SanitizerOnSamples != "" {
+			o.logf("[%d-%s] sanitizer on samples: %s", t.ID, shortName(t.ID, target.Name), oneLineStr(target.SanitizerOnSamples, 200))
+		}
+		res.Lint = true
 	}
 
 	triage := o.triage(ctx, t, target)
@@ -309,6 +325,7 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 	}
 
 	var reports []prompts.AttemptReport
+	sanitized := 0
 	for i, in := range inputs {
 		if ctx.Err() != nil {
 			break
@@ -358,11 +375,67 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 			reports = append(reports, rep)
 			return reports, cand, true
 		}
+		if o.Lint && sanitized < o.maxSanitized() && rep.RefVerdict == model.VerdictOK && rep.TargetVerdict == model.VerdictOK {
+			if sz, ok := o.Gate.Runner.(runner.Sanitizer); ok {
+				sanitized++
+				wall := time.Duration(tlmsOf(t)) * time.Millisecond * 6
+				if report, err := sz.Sanitize(ctx, target, ver.Candidate.InputPath, wall); err == nil && report != "" {
+					rep.Sanitizer = report
+					o.logf("[%d-%s] sanitizer on %s: %s", t.ID, shortName(t.ID, target.Name), rep.Artifact, oneLineStr(report, 200))
+				}
+			}
+		}
 		o.logf("[%d-%s] attempt %s: ref=%s target=%s cpu=%dms accepted=%v reject=%q",
 			t.ID, shortName(t.ID, target.Name), rep.Artifact, rep.RefVerdict, rep.TargetVerdict, rep.CPUMs, false, rep.Rejected)
 		reports = append(reports, rep)
 	}
 	return reports, model.Candidate{}, false
+}
+
+func (o *Options) maxSanitized() int {
+	if o.MaxSanitizedPerRound > 0 {
+		return o.MaxSanitizedPerRound
+	}
+	return 6
+}
+
+// sanitizeSamples runs the target under ASan/UBSan on every published sample
+// and joins the findings. Samples are tiny, so this costs a build and a few
+// milliseconds, and a finding here is the cheapest possible diagnosis.
+func (o *Options) sanitizeSamples(ctx context.Context, t model.Task, target model.Solution) string {
+	sz, ok := o.Gate.Runner.(runner.Sanitizer)
+	if !ok || target.Lang != "cpp" {
+		return ""
+	}
+	dir, err := os.MkdirTemp("", "san-samples-")
+	if err != nil {
+		return ""
+	}
+	defer os.RemoveAll(dir)
+	var b strings.Builder
+	for i, sm := range t.Samples {
+		p := filepath.Join(dir, fmt.Sprintf("%d.in", i+1))
+		if err := os.WriteFile(p, []byte(strings.TrimRight(sm.Input, "\n")+"\n"), 0o644); err != nil {
+			continue
+		}
+		report, err := sz.Sanitize(ctx, target, p, 20*time.Second)
+		if err != nil {
+			o.logf("[%d-%s] sanitizer build failed: %v", t.ID, shortName(t.ID, target.Name), err)
+			return ""
+		}
+		if report != "" {
+			fmt.Fprintf(&b, "sample %d:\n%s", i+1, report)
+		}
+	}
+	return b.String()
+}
+
+func oneLineStr(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > n {
+		return s[:n] + "…"
+	}
+	return s
 }
 
 // seedWorkspace puts the material the model would otherwise waste turns on into

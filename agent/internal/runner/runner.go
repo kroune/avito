@@ -129,6 +129,123 @@ func (l *Local) Diagnostics(ctx context.Context, sol model.Solution) (string, er
 	return out, nil
 }
 
+// Sanitizer is implemented by runners that can execute a solution under
+// AddressSanitizer and UndefinedBehaviorSanitizer and report what they saw.
+type Sanitizer interface {
+	Sanitize(ctx context.Context, sol model.Solution, input string, wall time.Duration) (string, error)
+}
+
+// Sanitize runs a C++ solution built with ASan and UBSan on one input and
+// returns a compact report of every runtime error the sanitizers printed, ""
+// when they stayed silent. Python solutions get "". The judge runs no
+// sanitizer, so a report is never a verdict: it is evidence of which line
+// misbehaves on which input, which is exactly what a feedback round needs.
+func (l *Local) Sanitize(ctx context.Context, sol model.Solution, input string, wall time.Duration) (string, error) {
+	if sol.Lang != "cpp" {
+		return "", nil
+	}
+	bin, err := l.sanitizedBinary(ctx, sol)
+	if err != nil {
+		return "", err
+	}
+	in, err := os.Open(input)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	if wall <= 0 {
+		wall = 20 * time.Second
+	}
+	rctx, cancel := context.WithTimeout(ctx, wall)
+	defer cancel()
+	cmd := exec.CommandContext(rctx, bin)
+	agent.IsolateProcess(cmd)
+	cmd.Stdin = in
+	var stdout, stderr limitedBuffer
+	stdout.limit, stderr.limit = 1<<16, 64<<10
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.Dir = l.WorkDir
+	cmd.Env = append(os.Environ(),
+		"ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:abort_on_error=0",
+		"UBSAN_OPTIONS=print_stacktrace=0:halt_on_error=0")
+	_ = cmd.Run()
+	if rctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		return "", nil // too slow under instrumentation: no evidence either way
+	}
+	src := filepath.Join(l.BinDir, sanitizedKey(sol)+".cpp")
+	return compactSanitizer(stderr.String(), src, 2500), nil
+}
+
+func sanitizedKey(sol model.Solution) string {
+	sum := sha256.Sum256([]byte("san:" + sol.Source))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (l *Local) sanitizedBinary(ctx context.Context, sol model.Solution) (string, error) {
+	key := sanitizedKey(sol)
+	out := filepath.Join(l.BinDir, key+".san")
+	if st, err := os.Stat(out); err == nil && st.Size() > 0 {
+		return out, nil
+	}
+	if err := os.MkdirAll(l.BinDir, 0o755); err != nil {
+		return "", err
+	}
+	src := filepath.Join(l.BinDir, key+".cpp")
+	if err := os.WriteFile(src, []byte(sol.Source), 0o644); err != nil {
+		return "", err
+	}
+	args := []string{"-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all",
+		"-std=c++17", "-Wno-narrowing", "-Wno-c++11-narrowing", "-o", out, src}
+	// Recovery is wanted: a report should list every problem the input
+	// triggers, not stop at the first. ASan cannot recover from a bad access,
+	// but UBSan can, so the flag is narrowed to what makes sense.
+	args[4] = "-fsanitize-recover=undefined"
+	cmd := exec.CommandContext(ctx, "g++", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("sanitized build of %s: %v: %s", sol.Name, err, truncate(stderr.String(), 1000))
+	}
+	return out, nil
+}
+
+// compactSanitizer keeps the lines that name a problem and where it is, with
+// the cache path replaced by "line", capped at n bytes, duplicates dropped.
+func compactSanitizer(s, src string, n int) string {
+	var b strings.Builder
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(s, "\n") {
+		ln = strings.TrimSpace(ln)
+		switch {
+		case strings.Contains(ln, "runtime error:"),
+			strings.HasPrefix(ln, "==") && strings.Contains(ln, "ERROR: AddressSanitizer"),
+			strings.Contains(ln, "SUMMARY: AddressSanitizer"),
+			strings.HasPrefix(ln, "READ of size"), strings.HasPrefix(ln, "WRITE of size"),
+			strings.HasPrefix(ln, "#0 ") && strings.Contains(ln, ".cpp:"):
+		default:
+			continue
+		}
+		ln = strings.ReplaceAll(ln, src+":", "line ")
+		if i := strings.Index(ln, "ERROR: AddressSanitizer"); i >= 0 {
+			ln = ln[i+len("ERROR: "):]
+			if j := strings.Index(ln, " on address"); j >= 0 {
+				ln = ln[:j]
+			}
+		}
+		if seen[ln] {
+			continue
+		}
+		seen[ln] = true
+		b.WriteString(ln)
+		b.WriteByte('\n')
+		if b.Len() > n {
+			b.WriteString("…\n")
+			break
+		}
+	}
+	return b.String()
+}
+
 // compactDiagnostics strips the cache path from the compiler output and keeps
 // only warning and error lines with their source excerpt, capped at n bytes.
 func compactDiagnostics(s, src string, n int) string {

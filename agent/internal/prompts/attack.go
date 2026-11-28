@@ -104,11 +104,23 @@ func CandidateNote(s Strategy) string {
 // collected them. Empty when there are none, so prompts without hints are
 // byte-identical to prompts of a run that never asked for them.
 func diagnosticsSection(target model.Solution) string {
-	d := strings.TrimSpace(target.Diagnostics)
-	if d == "" {
-		return ""
+	var b strings.Builder
+	if d := strings.TrimSpace(target.Diagnostics); d != "" {
+		b.WriteString("## Compiler diagnostics for the target (g++ -Wall -Wextra -Wshadow)\n\n")
+		b.WriteString(fence("text", truncate(d, 4000)))
+		b.WriteString("\n\nThese are hints, not proof: an unused variable, a shadowed name, a signed/unsigned comparison or an uninitialised read often points straight at the bug, but the warning itself is not a countertest.\n\n")
 	}
-	return "## Compiler diagnostics for the target (g++ -Wall -Wextra -Wshadow)\n\n" +
-		fence("text", truncate(d, 4000)) +
-		"\n\nThese are hints, not proof: an unused variable, a shadowed name, a signed/unsigned comparison or an uninitialised read often points straight at the bug, but the warning itself is not a countertest.\n\n"
+	if target.Lang == "cpp" {
+		if tbl := BufferTable(target.Source); tbl != "" {
+			b.WriteString("## Fixed-size buffers in the target\n\n")
+			b.WriteString(tbl)
+			b.WriteString("\nCompare each capacity with the statement's maxima for the quantity it holds (N, M, values, string length, plus the 1-based offset). A buffer one slot short of the maximum is a crash or a silent overwrite on a maximal input.\n\n")
+		}
+	}
+	if s := strings.TrimSpace(target.SanitizerOnSamples); s != "" {
+		b.WriteString("## Sanitizer findings on the published samples\n\n")
+		b.WriteString(fence("text", truncate(s, 2000)))
+		b.WriteString("\n\nThe target built with ASan/UBSan already misbehaves on the samples; the judge's plain build hides it, so the countertest must make the same bug change the output or crash.\n\n")
+	}
+	return b.String()
 }
