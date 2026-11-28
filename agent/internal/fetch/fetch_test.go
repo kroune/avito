@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"hackagent/internal/model"
@@ -17,6 +18,7 @@ import (
 // of problems 1 and 2, the task index and two raw material files.
 type fixtureServer struct {
 	*httptest.Server
+	mu   sync.Mutex // the fetcher downloads materials concurrently
 	hits map[string]int
 }
 
@@ -28,8 +30,16 @@ func newFixtureServer(t *testing.T) *fixtureServer {
 	return fs
 }
 
+func (f *fixtureServer) hitCount(path string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hits[path]
+}
+
 func (f *fixtureServer) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
 	f.hits[r.URL.Path]++
+	f.mu.Unlock()
 	read := func(name string) []byte {
 		raw, err := os.ReadFile(filepath.Join("testdata", name))
 		if err != nil {
@@ -354,7 +364,7 @@ func TestNoCookie(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cookie") {
 		t.Fatalf("err = %v, want a cookie error", err)
 	}
-	if srv.hits["/tasks/1"] != 0 {
+	if srv.hitCount("/tasks/1") != 0 {
 		t.Error("request sent without a cookie")
 	}
 }
@@ -365,14 +375,20 @@ func TestCookieFromEnv(t *testing.T) {
 	o := optsFor(srv.Server, t.TempDir())
 	o.Cookie = ""
 
+	// One downloads materials concurrently, so the capture must be guarded.
+	var mu sync.Mutex
 	var seen string
 	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		seen = r.Header.Get("Cookie")
+		mu.Unlock()
 		srv.handle(w, r)
 	})
 	if _, err := One(context.Background(), o, 1); err != nil {
 		t.Fatalf("One: %v", err)
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if seen != "hc_session=from-env" {
 		t.Errorf("Cookie header = %q", seen)
 	}

@@ -26,11 +26,11 @@ TL 2 s, task 3 0.5 s, others 4 s).
 | `-seeds`, `-rounds`, `-max-strategies` | 40 / 2 / 4 | generator samples per round, feedback rounds, strategies per pair | Not ablated separately. |
 | `-label X` | — | writes to `data/exp/X/{breakers,work}` instead of `data/{breakers,work}` so arms do not share state | — |
 | `-only-pending` | true | skip pairs with a stored proof | — |
-| `-specs` / `-arbiter-specs` | **true** / **true** | synthesise a task spec per task (`internal/spec`: validator + generator on speclib); its validate replaces the plain validator in the gate, its generator feeds the fuzzer | unmeasured against `-validators` alone; synthesis cost in the table below |
-| `-fuzz` | **true** | harness-side fuzzer per task over the spec's profiles (`internal/fuzz`), token-free, against every unproven wrong solution; proofs stored as `fuzz:<profile>` | unmeasured on a full run; forensics motivating it: 26 of 47 local proofs were brute force the model wrote inside its turns, 11 harness seed sampling, 9 reasoning |
-| `-fuzz-max` | 300 | generated inputs per task | unmeasured |
-| `-fuzz-head-start` | 90s | how long a task's pair workers wait for the fuzzer before the first model call; the fuzzer keeps running after | unmeasured |
-| `-slots` / `-model-slots` | NumCPU-1 / 2 | runner slots shared by all gate checks; fuzz checks only use slots beyond the reserve (`internal/sched`) | unmeasured |
+| `-specs` / `-arbiter-specs` | **true** / **true** | synthesise a task spec per task (`internal/spec`: validator + generator on speclib); its validate replaces the plain validator in the gate, its generator feeds the fuzzer | unmeasured against `-validators` alone on a full run; synthesis cost in the table below. Cached specs re-validate in ~2 s, 0 tokens |
+| `-fuzz` | **true** | harness-side fuzzer per task over the spec's profiles (`internal/fuzz`), token-free, against every unproven wrong solution; proofs stored as `fuzz:<profile>` | smoke 2026-11-28 (tasks 1+8, `-label fuzz-smoke`, `-only-pending=false`): **8 of 10 pairs proven by the fuzzer** inside its 90 s head start (1-1, 1-3, 1-4, 1-5, 8-1..8-4; WA, 2×ML, TL, RE), 0 reference failures, 300 inputs/task in ~50 s. Run total 10/10, 283k in / 17.6k out for 10 pairs = 28k in/pair vs the 41k mean of the plain arm (and the workers re-attacked fuzz-proven pairs only because `-only-pending=false`). Full 50-pair ablation unmeasured. `data/exp/logs/fuzz-smoke.log` |
+| `-fuzz-max` | 300 | generated inputs per task | both smoke tasks hit the cap; unmeasured beyond it |
+| `-fuzz-head-start` | 90s | how long a task's pair workers wait for the fuzzer before the first model call; the fuzzer keeps running after | in the smoke all fuzz proofs landed within the head start; sweep unmeasured |
+| `-slots` / `-model-slots` | NumCPU-1 / 2 | runner slots shared by all gate checks; fuzz checks only use slots beyond the reserve (`internal/sched`) | unmeasured; starvation covered by a unit test |
 
 ## Environment switches
 
@@ -54,7 +54,7 @@ and answer modes → **5/50** (vs 45–48 for the pipeline).
 | checker | floor + arbiter | 3, 7 (×3 runs) | 1–2 | 46k–137k | 44k–153k |
 | validator | floor | all 10 | 1 (10 a.m. failure before the markup fix) | 37k–96k | 0 |
 | validator | floor + arbiter | all 10 | 1–3 | 32k–388k | 46k–268k |
-| spec | floor + arbiter | 1, 8 | see `data/exp/logs/spec-{1,8}.log` (filled in after the smoke run below) | | |
+| spec | floor + arbiter | 1, 8 | 1 each | 121k / 130k | 48k / 56k |
 
 ## Judge facts from the submission history (`data/site/subs/index.json`)
 
