@@ -48,17 +48,27 @@ per step, rounds per strategy, strategies per pair, `-pair-tokens` and
 
 Accepts an input only when: the synthesised validator accepts it; the reference
 runs OK; and the target fails with a verdict the judge counts. A timeout needs
-CPU time of at least `MinMargin` (1.4) × the kill threshold, measured on a
+CPU time of at least the per-language margin of `internal/verify/speed.go`
+(0.65 × the kill threshold for C++, 2.11 × for Python), measured on a
 serialised timing lane with repeats, because CPU time moves by tens of percent
-under load. A memory verdict comes from the child's peak RSS. For problems
+under load. `MinMargin` only raises that margin. The two numbers come from the
+judge's own verdict history: solutions whose local cost was identical were
+answered both "Удачный взлом (TL)" and "Неудачный взлом", and at such a
+straddle the judge's run lands exactly on the limit, so the ratio of the
+judge's speed to this machine's is limit ÷ local CPU. It is 2.30 for tight
+integer C++ and 0.71 for CPython, which is why a single 1.4 margin missed C++
+timeouts and claimed Python ones that the judge did not reproduce. On other
+hardware, re-measure and set `HACK_JUDGE_RATIO=cpp=…,py=…`. A memory verdict comes from the child's peak RSS. For problems
 with several correct answers an output difference is not proof until a
 synthesised checker rejects the target's output.
 
 The gate never rewrites tokens: the proof is for the bytes that get
 submitted. It rejects, naming the rule, what the judge was measured to reject
 (BOM, NUL, non-ASCII, lone CR, blank line before the end, plus sign, a run of
-blanks beyond 4 KB) and normalises only what the judge ignores (CRLF, trailing
-whitespace-only lines, the final newline). A checker rejection of the target
+blanks beyond 100 KB) and normalises only what the judge ignores (CRLF and
+trailing whitespace-only lines). A missing final newline is left missing: the
+judge accepts it, and adding one byte pushed a cap-sized input over the size
+cap, which is how a real proof got rejected by our own validator. A checker rejection of the target
 counts only after the same checker accepts the reference's own output on that
 input; otherwise the checker is distrusted for the run and the case is logged
 to `data/checkers/<id>.failures.jsonl`.
@@ -133,7 +143,27 @@ go run ./cmd/hackagent report
 go run ./cmd/hackagent gate -task 3 -input some.in        # against all five wrong solutions
 go run ./cmd/hackagent recheck                             # re-gate every proof under the current environment
 go run ./cmd/hackagent export -out submit
+go run ./cmd/hackagent judge -in submit                    # replay the judge locally on every file
+go run ./cmd/hackagent judge -serve :8714                  # same judge behind the cabinet's endpoint
 ```
+
+## The local judge (`internal/judge`)
+
+The contest's API and submissions close between the stages, so the judge is
+replayed locally: the same three verdicts, the same byte rules, one run and no
+timing margin, plus an `uncertain` note wherever the local answer could differ
+from the real one (a predicted time within 10% of the threshold, a multi-answer
+task with no checker, a killed run whose true cost is only bounded from below).
+`judge -serve` answers `POST /submissions` with a multipart `archive` field and
+`GET /submissions/{id}`, so the export-upload-verdict loop can be rehearsed
+with nothing behind it; every judged file is kept under `data/judge/`.
+
+`tools/replaysite` replays the 92 downloaded submissions that carry a real
+verdict and prints the agreement matrix. It agrees on 88 of 92. The four it
+misses are the calibration itself: one stale generated validator for task 2,
+and three inputs whose predicted time sits within 0.5% of the threshold, where
+the judge's own noise decides. That replay is what found the final-newline bug,
+the blank-run cap and the digit-length rule below.
 
 Configuration is read from the environment with `.env.local` as fallback:
 `HACK_LLM_PROFILE` (`contest` for the hosted Qwen, `nessy` for the local dev

@@ -108,7 +108,7 @@ func TestRunPairRecordsTriage(t *testing.T) {
 	task := testTask()
 	run := &scriptRunner{byName: map[string]model.RunResult{
 		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
-		"1-1":       {Verdict: model.VerdictTL, CPUms: 6000},
+		"1-1":       {Verdict: model.VerdictTL, CPUms: 12000}, // 3x the limit: past the calibrated Python margin
 	}}
 	opts := newOptions(t, srv.URL, run, dir)
 	opts.NoTriage = false
@@ -134,7 +134,7 @@ func TestRunPairProvesAndStoresACandidate(t *testing.T) {
 	task := testTask()
 	run := &scriptRunner{byName: map[string]model.RunResult{
 		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
-		"1-1":       {Verdict: model.VerdictTL, CPUms: 6000},
+		"1-1":       {Verdict: model.VerdictTL, CPUms: 12000}, // 3x the limit: past the calibrated Python margin
 	}}
 	opts := newOptions(t, srv.URL, run, dir)
 

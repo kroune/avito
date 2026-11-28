@@ -56,7 +56,10 @@ func TestGateAcceptsTimeoutOnlyAboveMargin(t *testing.T) {
 		accepted       bool
 		mentionsMargin bool
 	}{
-		{"clear timeout", 6000, true, false},
+		// The task's solutions are Python, so the calibrated margin is 2.11:
+		// the judge's CPython runs faster than this machine's.
+		{"clear timeout", 9000, true, false},
+		{"over the limit but under the calibrated margin", 6000, false, true},
 		{"borderline timeout", 4200, false, true},
 		{"exactly at threshold", 4000, false, true},
 	} {
@@ -239,6 +242,52 @@ func TestGateRejectsJudgeForbiddenByteShapes(t *testing.T) {
 	}
 }
 
+// TestCppMarginIsLooser pins the other half of the calibration: the judge's
+// C++ box is slower than this machine, so a local run at two thirds of the
+// limit already predicts a judge timeout with the safety factor applied.
+func TestCppMarginIsLooser(t *testing.T) {
+	dir := t.TempDir()
+	in := writeInput(t, dir, "1 2\n")
+	task := testTask(model.AnswerUnique)
+	task.Wrong[0].Lang = "cpp"
+	for _, tc := range []struct {
+		cpu      int64
+		accepted bool
+	}{
+		{2800, true},  // 0.70 of the 4000 ms limit, above the 0.65 required
+		{2000, false}, // 0.50, below it
+	} {
+		f := &fakeRunner{byName: map[string]model.RunResult{
+			"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+			"1-1":       {Verdict: model.VerdictTL, CPUms: tc.cpu},
+		}}
+		g := &Gate{Runner: f, Repeats: 1}
+		res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Accepted != tc.accepted {
+			t.Fatalf("cpu %d: accepted=%v want %v (%s)", tc.cpu, res.Accepted, tc.accepted, res.Reason)
+		}
+	}
+}
+
+func TestMarginFor(t *testing.T) {
+	if got := MarginFor("cpp"); got < 0.64 || got > 0.66 {
+		t.Fatalf("cpp margin %.2f, want about 0.65", got)
+	}
+	if got := MarginFor("py"); got < 2.10 || got > 2.12 {
+		t.Fatalf("py margin %.2f, want about 2.11", got)
+	}
+	if got := MarginFor("rust"); got != 1.4 {
+		t.Fatalf("an unmeasured language must keep the conservative 1.4, got %.2f", got)
+	}
+	t.Setenv("HACK_JUDGE_RATIO", "cpp=1.0")
+	if got := MarginFor("cpp"); got != SafetyFactor {
+		t.Fatalf("override ignored: %.2f", got)
+	}
+}
+
 func TestNormalize(t *testing.T) {
 	cases := []struct {
 		in, want string
@@ -247,7 +296,8 @@ func TestNormalize(t *testing.T) {
 		{"1 2\n", "1 2\n", false},
 		{"1  2\n\n\n", "1  2\n", true},
 		{"1\t2\r\n3\r\n", "1\t2\n3\n", true},
-		{"1\n2", "1\n2\n", true},
+		{"1\n2", "1\n2", false}, // a missing final newline is accepted by the judge, so it is kept
+		{"1\n2\n\n", "1\n2\n", true},
 		{"1 2 \n \n", "1 2 \n", true},
 		{"007 -5\n", "007 -5\n", false},
 	}

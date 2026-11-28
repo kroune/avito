@@ -141,11 +141,15 @@ class Reader(object):
         body = tok[1:] if tok[0] == "-" else tok
         if not body or not body.isdigit():
             raise Fail("%s %s on line %d is not an integer" % (name, _clip(tok), self._li + 1))
-        digits = body.lstrip("0") or "0"
         bound = max(abs(lo) if lo is not None else 0, abs(hi) if hi is not None else 0)
-        if (lo is not None or hi is not None) and len(digits) > len(str(bound)):
-            raise Fail("%s %s on line %d is out of range [%s, %s]" % (name, _clip(tok), self._li + 1, lo, hi))
-        v = int(digits)
+        # Measured on the real judge: leading zeros are accepted, but a token
+        # longer than the bound's digit count is rejected even when its value
+        # fits (16 zero-padded digits against a 10^9 bound: "Некорректный
+        # тест"). Count the raw digits, not the stripped ones.
+        if (lo is not None or hi is not None) and len(body) > len(str(bound)):
+            raise Fail("%s %s on line %d has %d digits, at most %d allowed by the range [%s, %s]"
+                       % (name, _clip(tok), self._li + 1, len(body), len(str(bound)), lo, hi))
+        v = int(body.lstrip("0") or "0")
         if tok[0] == "-":
             v = -v
         if lo is not None and v < lo:

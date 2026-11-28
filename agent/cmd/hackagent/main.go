@@ -8,6 +8,7 @@
 //	hackagent checker   synthesise and validate the output checker of one problem
 //	hackagent validator synthesise and validate the input validator of one problem
 //	hackagent spec      synthesise and validate the task spec (validator + generator) of one problem
+//	hackagent judge     replay the contest judge locally
 //	hackagent gate      check a single input against a single solution
 //	hackagent report    summarise what is proven so far
 //	hackagent export    write submission files
@@ -20,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -35,6 +37,7 @@ import (
 	"hackagent/internal/checker"
 	"hackagent/internal/fetch"
 	"hackagent/internal/fuzz"
+	"hackagent/internal/judge"
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/pipeline"
@@ -77,6 +80,8 @@ func main() {
 		err = cmdChecker(ctx, os.Args[2:])
 	case "validator":
 		err = cmdValidator(ctx, os.Args[2:])
+	case "judge":
+		err = cmdJudge(ctx, os.Args[2:])
 	case "spec":
 		err = cmdSpec(ctx, os.Args[2:])
 	case "gate":
@@ -106,6 +111,7 @@ func usage() {
   checker   synthesise and validate the output checker of one problem
   validator synthesise and validate the input validator of one problem
   spec      synthesise and validate the task spec (validator + generator) of one problem
+  judge     replay the contest judge on a file, a ZIP or a directory; -serve starts the local cabinet
   gate      check one input file against the wrong solutions of a task
   report    summarise the store
   export    write submission files
@@ -1220,5 +1226,118 @@ func reviewArtifact(ctx context.Context, t model.Task, spec synth.Spec, arb synt
 	} else {
 		log.Printf("arbiter: accept in %s, %d/%d tokens", time.Since(started).Round(time.Second), used.InputTokens, used.OutputTokens)
 	}
+	return nil
+}
+
+// cmdJudge replays the contest judge on saved countertests: same verdict
+// vocabulary, no margin, single run. With -serve it answers the cabinet's
+// submission endpoint locally.
+func cmdJudge(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("judge", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	in := fs.String("in", "", "a .in file, a .zip, or a directory of .in files")
+	serve := fs.String("serve", "", "listen address for the local cabinet, e.g. :8714")
+	fs.Parse(args)
+	if *in == "" && *serve == "" {
+		return fmt.Errorf("one of -in or -serve is required")
+	}
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	if modes, err := readModes(filepath.Join(*dir, "answer-modes.json")); err == nil {
+		for i := range tasks {
+			if m, ok := modes[tasks[i].ID]; ok {
+				tasks[i].AnswerMode = model.AnswerMode(m)
+			}
+		}
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	local.TimingSem = make(chan struct{}, 1)
+	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
+		return err
+	}
+	specs := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
+	plain := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
+	checkers := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
+	j := &judge.Judge{
+		Tasks:  tasks,
+		Runner: local,
+		ValidatorFor: func(t model.Task) string {
+			if p := specs.Cached(t); p != "" {
+				return p
+			}
+			return plain.Cached(t)
+		},
+		Validate: func(ctx context.Context, path, input string) (bool, string, error) {
+			if filepath.Dir(path) == filepath.Clean(specs.Dir) {
+				return spec.Validate(ctx, path, input)
+			}
+			return validator.Run(ctx, path, input)
+		},
+		CheckerFor: checkers.Cached,
+		Dir:        filepath.Join(*dir, "judge"),
+	}
+
+	if *serve != "" {
+		srv := &judge.Server{Judge: j}
+		log.Printf("local judge on %s: POST /submissions (multipart field archive), GET /submissions/{id}", *serve)
+		httpSrv := &http.Server{Addr: *serve, Handler: srv.Handler()}
+		go func() { <-ctx.Done(); httpSrv.Shutdown(context.Background()) }()
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			return err
+		}
+		return nil
+	}
+
+	var results []judge.Result
+	st, err := os.Stat(*in)
+	if err != nil {
+		return err
+	}
+	switch {
+	case st.IsDir():
+		entries, err := os.ReadDir(*in)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".in") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(*in, e.Name()))
+			if err != nil {
+				return err
+			}
+			results = append(results, j.File(ctx, e.Name(), raw))
+		}
+	case strings.HasSuffix(strings.ToLower(*in), ".zip"):
+		raw, err := os.ReadFile(*in)
+		if err != nil {
+			return err
+		}
+		results, err = j.Zip(ctx, raw)
+		if err != nil {
+			return err
+		}
+	default:
+		raw, err := os.ReadFile(*in)
+		if err != nil {
+			return err
+		}
+		results = append(results, j.File(ctx, filepath.Base(*in), raw))
+	}
+	hacks := 0
+	for _, r := range results {
+		line := fmt.Sprintf("%-8s %-22s %s", r.Pair, r.Verdict, r.Detail)
+		if r.Uncertain != "" {
+			line += " [uncertain: " + r.Uncertain + "]"
+		}
+		fmt.Println(line)
+		if r.Verdict == judge.VerdictHack || r.Verdict == judge.VerdictHackTL {
+			hacks++
+		}
+	}
+	fmt.Printf("hacked %d of %d\n", hacks, len(results))
 	return nil
 }

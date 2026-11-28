@@ -28,7 +28,8 @@ import (
 type Gate struct {
 	Runner runner.Runner
 
-	// MinMargin is the required ratio of the target's CPU time to the judge kill
+	// MinMargin raises the per-language calibrated margin; it never lowers it.
+	// It is the required ratio of the target's CPU time to the judge kill
 	// threshold for a timeout to count as proven. 1.0 means "just over the line",
 	// which is a coin flip on unknown hardware; 1.5 is a reasonable default.
 	MinMargin float64
@@ -176,12 +177,15 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		return Result{Reason: "target did not execute: " + string(targetRes.Verdict)}, nil
 
 	case model.VerdictTL:
-		margin := g.MinMargin
-		if margin <= 0 {
-			margin = 1.4
+		// The required margin is calibrated per language against the judge's
+		// own verdict history (see speed.go); MinMargin only raises it.
+		margin := MarginFor(target.Lang)
+		if g.MinMargin > margin {
+			margin = g.MinMargin
 		}
 		if res.Candidate.Evidence.Margin < margin {
-			res.Reason = fmt.Sprintf("timeout margin %.2f below required %.2f", res.Candidate.Evidence.Margin, margin)
+			res.Reason = fmt.Sprintf("timeout margin %.2f below the %.2f required for %s, predicted %d ms of the %d ms limit on the judge",
+				res.Candidate.Evidence.Margin, margin, target.Lang, PredictedJudgeMS(target.Lang, targetRes.CPUms), tlms)
 			return res, nil
 		}
 		res.Accepted = true
@@ -270,10 +274,10 @@ func (g *Gate) isMultiAnswer(t model.Task) bool {
 // byte, any non-ASCII byte, a lone carriage return, a blank line before the
 // end of the content, a plus sign on a number, a run of blanks of more than
 // MaxBlankRun bytes on one line. It changes bytes only in the two ways the
-// judge demonstrably does not care about: CRLF becomes LF and the file ends
-// with exactly one newline (whitespace-only lines after the last content
-// line are dropped, a missing final newline is added). It reports whether
-// anything changed. Spacing inside a line is left exactly as given: the judge
+// judge demonstrably does not care about: CRLF becomes LF and whitespace-only
+// lines after the last content line are dropped. A missing final newline is
+// left missing, because the judge accepts it and one extra byte can push a
+// cap-sized input over the size cap. It reports whether anything changed. Spacing inside a line is left exactly as given: the judge
 // accepts it and the proof must be for the submitted bytes.
 func Normalize(raw []byte) ([]byte, bool, error) {
 	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
@@ -308,7 +312,7 @@ func Normalize(raw []byte) ([]byte, bool, error) {
 	if last == 0 {
 		return nil, false, fmt.Errorf("input holds no tokens")
 	}
-	if last != len(lines) || !hadFinalNewline {
+	if last != len(lines) {
 		changed = true
 	}
 	lines = lines[:last]
@@ -325,15 +329,17 @@ func Normalize(raw []byte) ([]byte, bool, error) {
 			}
 		}
 	}
-	out := strings.Join(lines, "\n") + "\n"
+	out := strings.Join(lines, "\n")
+	if hadFinalNewline || last != len(lines) {
+		out += "\n"
+	}
 	return []byte(out), changed, nil
 }
 
 // MaxBlankRun is the longest run of blanks on one line the gate lets through.
-// The judge accepts a 100 KB padded file and rejects a 1 MiB run of spaces;
-// no honest input needs more than a few blanks between two tokens, so the
-// gate draws the line where speclib does.
-const MaxBlankRun = 4096
+// A submitted input with a run of 102400 blanks was judged a valid test, and
+// a 1 MiB run was not, so the line sits at the largest run seen accepted.
+const MaxBlankRun = 102400
 
 func longestBlankRun(s string) int {
 	best, cur := 0, 0
