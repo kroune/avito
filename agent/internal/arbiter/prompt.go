@@ -69,6 +69,9 @@ func kindHints(kind string) (hints, files string) {
 	case "validator":
 		return "For a validator: one input per constraint of the statement, violating exactly that constraint and nothing else, which must be rejected; inputs on both sides of every boundary; and well-formed inputs at the extremes, which must be accepted.",
 			"input only"
+	case "spec":
+		return "For a spec: run python3 spec.py <file> on one input per constraint and promise of the statement, violating exactly that one (a count off by one, an index of N+1, a broken guarantee such as a disconnected graph or equal endpoints, a duplicate where distinctness is promised), which must exit 1; and on well-formed inputs at the extremes, which must exit 0. Then run python3 spec.py gen <seed> <profile> for several seeds of every profile (python3 spec.py profiles lists them), pipe each output into python3 spec.py <file> and into ./correct.sh, and reject when a generated input is rejected by validate, breaks a promise of the statement that validate failed to check, or makes ./correct.sh crash or run past the time limit. A rejection names the input file; got starts with the exit code of python3 spec.py <file> on it.",
+			"input only (a file you wrote or one you saved from gen)"
 	default:
 		return "Probe both directions: cases the program must accept and cases it must reject.",
 			"input, plus ref and target when the contract takes them"
@@ -112,6 +115,9 @@ func taskPrompt(t model.Task, spec synth.Spec, artifactName, source string) stri
 	case "validator":
 		b.WriteString("1. From the statement, list every constraint on the input: counts, ranges, structure, formatting.\n")
 		b.WriteString("2. For each constraint write an input that violates only it, and one that sits on its boundary. Run the validator on each with bash.\n")
+	case "spec":
+		b.WriteString("1. From the statement, list every constraint and promise on the input: counts, ranges, structure, distinctness, connectivity, size.\n")
+		b.WriteString("2. For each one write an input that violates only it and run python3 spec.py <file> on it; then sample every profile with python3 spec.py gen and check each output against validate, against the statement's promises and against ./correct.sh.\n")
 	default:
 		b.WriteString("1. From the statement and the contract, list what the program must accept and what it must reject.\n")
 		b.WriteString("2. Write a test file for each item and run the program on it with bash.\n")

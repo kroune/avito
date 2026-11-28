@@ -323,6 +323,24 @@ func CompileFlags(out, src string) []string {
 	return []string{"-O2", "-std=c++17", "-Wno-narrowing", "-Wno-c++11-narrowing", "-o", out, src}
 }
 
+// Launcher returns a shell script that runs one seeded solution file
+// (<base>.py or <base>.cpp next to the script) on stdin, compiling C++ once
+// with the same flags the gate uses. Model workspaces get one per solution so
+// the model never guesses how a file is built or which interpreter runs it.
+func Launcher(base, lang string) string {
+	if lang == "cpp" {
+		return "#!/bin/sh\n" +
+			"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
+			"if [ ! -x \"$d/" + base + ".bin\" ] || [ \"$d/" + base + ".cpp\" -nt \"$d/" + base + ".bin\" ]; then\n" +
+			"  g++ " + strings.Join(CompileFlags("$d/"+base+".bin", "$d/"+base+".cpp"), " ") + " || exit 97\n" +
+			"fi\n" +
+			"exec \"$d/" + base + ".bin\" \"$@\"\n"
+	}
+	return "#!/bin/sh\n" +
+		"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
+		"exec " + PythonPath() + " \"$d/" + base + ".py\" \"$@\"\n"
+}
+
 // Run executes the solution `Repeats` times and keeps the cheapest run, which
 // is the most stable estimator of the true CPU cost under a noisy machine.
 // Conclusive results are served from CacheDir when the same solution already

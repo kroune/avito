@@ -172,12 +172,12 @@ func (a *LLM) Review(ctx context.Context, t model.Task, spec synth.Spec, _ any, 
 // the program, not the writer's reasoning about it. When the writer's
 // workspace is absent, the statement and samples come from the task.
 func seed(t model.Task, ws *agent.Workspace, writerDir, artifactName string, source []byte) error {
-	for _, f := range []string{"statement.md", "harness.py"} {
+	for _, f := range []string{"statement.md", "harness.py", "speclib.py", "correct.py", "correct.cpp", "correct.sh"} {
 		if err := copyFile(filepath.Join(writerDir, f), filepath.Join(ws.Root, f)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
-	for _, d := range []string{"samples", "refs"} {
+	for _, d := range []string{"samples", "refs", "reject"} {
 		if err := copyDir(filepath.Join(writerDir, d), filepath.Join(ws.Root, d)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -217,7 +217,11 @@ func copyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(dst, raw, 0o644)
+	mode := os.FileMode(0o644)
+	if strings.HasSuffix(src, ".sh") {
+		mode = 0o755
+	}
+	return os.WriteFile(dst, raw, mode)
 }
 
 // copyDir copies the regular files below src, keeping the layout.

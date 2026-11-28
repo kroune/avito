@@ -545,8 +545,8 @@ func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) err
 	}
 	// Uniform launchers: the model runs ./correct.sh and ./target.sh and never
 	// has to know or guess how a C++ file is compiled.
-	files["correct.sh"] = launcher("correct", t.Correct.Lang)
-	files["target.sh"] = launcher("target", target.Lang)
+	files["correct.sh"] = runner.Launcher("correct", t.Correct.Lang)
+	files["target.sh"] = runner.Launcher("target", target.Lang)
 	for name, body := range files {
 		path, err := ws.Resolve(name)
 		if err != nil {
@@ -564,22 +564,6 @@ func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) err
 		}
 	}
 	return nil
-}
-
-// launcher returns a shell script that runs one seeded solution on stdin,
-// compiling C++ once with the same flags the gate uses.
-func launcher(base, lang string) string {
-	if lang == "cpp" {
-		return "#!/bin/sh\n" +
-			"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
-			"if [ ! -x \"$d/" + base + ".bin\" ] || [ \"$d/" + base + ".cpp\" -nt \"$d/" + base + ".bin\" ]; then\n" +
-			"  g++ " + strings.Join(runner.CompileFlags("$d/"+base+".bin", "$d/"+base+".cpp"), " ") + " || exit 97\n" +
-			"fi\n" +
-			"exec \"$d/" + base + ".bin\" \"$@\"\n"
-	}
-	return "#!/bin/sh\n" +
-		"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
-		"exec " + runner.PythonPath() + " \"$d/" + base + ".py\" \"$@\"\n"
 }
 
 // sampleGenerator runs a generator for a range of seeds and returns the produced
