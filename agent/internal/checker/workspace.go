@@ -89,7 +89,7 @@ func (s *Synth) referenceOutputs(ctx context.Context, t model.Task, ws *agent.Wo
 				return nil, err
 			}
 		}
-		res, err := s.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: in, Limits: t.Limits, Repeats: 1})
+		res, err := s.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: in, Limits: t.Limits})
 		if err != nil {
 			return nil, err
 		}

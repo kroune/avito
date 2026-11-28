@@ -83,7 +83,7 @@ func newOptions(t *testing.T, srvURL string, run *scriptRunner, dir string) *Opt
 	}
 	client := llm.New(llm.Config{BaseURL: srvURL, Model: "stub", MaxTokens: 1000},
 		&llm.Budget{InPerHour: 1 << 20, OutPerHour: 1 << 20, InTotal: 1 << 20, OutTotal: 1 << 20})
-	gate := &verify.Gate{Runner: run, Repeats: 1, MinMargin: 1.4}
+	gate := &verify.Gate{Runner: run, MinMargin: 1.4}
 	return &Options{
 		WorkDir:       filepath.Join(dir, "work"),
 		Gate:          gate,
@@ -113,8 +113,8 @@ func TestRunPairRecordsTriage(t *testing.T) {
 	opts := newOptions(t, srv.URL, run, dir)
 	opts.NoTriage = false
 	res := RunPair(context.Background(), opts, task, task.Wrong[0])
-	if !res.Found || res.Strategy != "gen_tl_worstcase" {
-		t.Fatalf("triage order was not followed: %+v", res)
+	if !res.CandidateReady || res.Found || res.Strategy != "gen_tl_worstcase" {
+		t.Fatalf("triage order was not followed or local candidate was treated as a server hack: %+v", res)
 	}
 	if got := atomic.LoadInt64(calls); got != 3 {
 		t.Fatalf("model calls %d, want 3 (triage + write + finish)", got)
@@ -139,8 +139,8 @@ func TestRunPairProvesAndStoresACandidate(t *testing.T) {
 	opts := newOptions(t, srv.URL, run, dir)
 
 	res := RunPair(context.Background(), opts, task, task.Wrong[0])
-	if !res.Found {
-		t.Fatalf("expected a proven countertest, got %+v", res)
+	if !res.CandidateReady || res.Found {
+		t.Fatalf("expected a local candidate, not a server hack, got %+v", res)
 	}
 	if res.Strategy != "gen_families" {
 		t.Fatalf("strategy %q", res.Strategy)
@@ -313,6 +313,8 @@ func TestCrossGateProvesSiblingsWithoutModelCalls(t *testing.T) {
 	}}
 	opts := newOptions(t, srv.URL, run, dir)
 	opts.SkipProven = true
+	opts.Lifecycle = NewLifecycle()
+	opts.Lifecycle.Proof(model.Candidate{TaskID: 1, Target: "1-4", Strategy: "earlier", Accepted: true})
 	if err := opts.Store.Append(model.Candidate{TaskID: 1, Target: "1-4", Strategy: "earlier", Accepted: true, Score: 80, InputSHA: "old", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
@@ -337,13 +339,56 @@ func TestCrossGateProvesSiblingsWithoutModelCalls(t *testing.T) {
 	if b, _ := opts.Store.Best(1, "1-4"); b.Strategy != "earlier" {
 		t.Fatalf("an already proven sibling was re-gated: %+v", b)
 	}
-	// A later RunPair on the cross-proven pair must stop before spending tokens.
+	// A later RunPair stops only after the server confirms the cross-gated
+	// candidate; its local presence alone is not enough.
+	opts.Lifecycle.Proof(model.Candidate{TaskID: 1, Target: "1-2", Strategy: "server_hacked", Accepted: true})
 	res = RunPair(context.Background(), opts, task, task.Wrong[1])
-	if !res.Found || res.Strategy != "cross:gen_families" {
-		t.Fatalf("pair proven meanwhile was attacked again: %+v", res)
+	if !res.Found || res.Strategy != "server_hacked" {
+		t.Fatalf("server-confirmed pair was attacked again: %+v", res)
 	}
 	if got := atomic.LoadInt64(calls); got != 2 {
 		t.Fatalf("model called for a pair that was already proven: %d calls", got)
+	}
+}
+
+func TestRunPairContinuesAfterLocalCandidateUntilServerVerdict(t *testing.T) {
+	dir := t.TempDir()
+	write := "```tool\n" + `{"tool":"write","args":{"path":"gen.py","content":"print(1, 2)\n"}}` + "\n```"
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"gen.py\"}}\n```"
+	srv, calls := scriptedLLM(t, []string{write, finish, write, finish})
+	task := testTask()
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictRE},
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+	opts.Lifecycle = NewLifecycle()
+	opts.SkipProven = true
+	opts.MaxStrategies = 2
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if !res.CandidateReady || res.Found {
+		raw, _ := os.ReadFile(filepath.Join(dir, "work", "1-1", "gen_families", "gen.py"))
+		t.Fatalf("local candidate must not be a server success: %+v; generator=%q", res, raw)
+	}
+	if got := atomic.LoadInt64(calls); got != 4 {
+		t.Fatalf("worker stopped after the first local candidate: %d model calls, want 4", got)
+	}
+	all, err := opts.Store.LoadAll(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range all {
+		if !c.Accepted && c.Strategy == "none" {
+			t.Fatalf("a pair with local candidates was recorded as a miss: %+v", c)
+		}
+	}
+	opts.Lifecycle.Proof(model.Candidate{TaskID: 1, Target: "1-1", Accepted: true})
+	res = RunPair(context.Background(), opts, task, task.Wrong[0])
+	if !res.Found || res.Strategy != "server_hacked" {
+		t.Fatalf("server verdict did not close the pair: %+v", res)
+	}
+	if got := atomic.LoadInt64(calls); got != 4 {
+		t.Fatalf("server-confirmed pair spent more model calls: %d", got)
 	}
 }
 
@@ -371,8 +416,8 @@ func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
 	}
 	opts.Sched = sched.New(2, 1)
 	res := RunPair(context.Background(), opts, task, task.Wrong[0])
-	if !res.Found {
-		t.Fatalf("expected a proof, got %+v", res)
+	if !res.CandidateReady || res.Found {
+		t.Fatalf("expected a local candidate, got %+v", res)
 	}
 	wsDir := filepath.Join(dir, "work", "1-1", "gen_families")
 	for _, name := range []string{"spec.py", "speclib.py"} {

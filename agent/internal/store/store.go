@@ -69,22 +69,25 @@ func (s *Store) MarkSeen(taskID int, target, sha string) bool {
 // Append writes one candidate.
 func (s *Store) Append(c model.Candidate) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	path := filepath.Join(s.Dir, fmt.Sprintf("%d.jsonl", c.TaskID))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	defer f.Close()
 	raw, err := json.Marshal(c)
-	if err != nil {
-		return err
+	if err == nil {
+		_, err = f.Write(append(raw, '\n'))
 	}
-	if _, err := f.Write(append(raw, '\n')); err != nil {
-		return err
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
 	}
-	s.seen[key(c.TaskID, c.Target, c.InputSHA)] = true
-	return nil
+	if err == nil {
+		s.seen[key(c.TaskID, c.Target, c.InputSHA)] = true
+	}
+	s.mu.Unlock()
+	return err
 }
 
 // LoadAll returns every record of one task.
@@ -180,13 +183,24 @@ func (s *Store) Export(dir string) ([]string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".in" {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				return nil, err
+			}
+		}
+	}
 	all, err := s.Accepted()
 	if err != nil {
 		return nil, err
 	}
 	best := map[string]model.Candidate{}
 	for _, c := range all {
-		k := fmt.Sprintf("%d-%s", c.TaskID, trimPrefix(c.Target, fmt.Sprintf("%d-", c.TaskID)))
+		k := model.SubmissionPair(c.TaskID, c.Target)
 		if cur, ok := best[k]; !ok || c.Score > cur.Score {
 			best[k] = c
 		}

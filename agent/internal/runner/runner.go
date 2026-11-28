@@ -25,10 +25,9 @@ import (
 
 // Spec is one execution request.
 type Spec struct {
-	Sol     model.Solution
-	Input   string // path to the input file
-	Limits  model.Limits
-	Repeats int // number of timed repetitions, 0 or 1 means a single run
+	Sol    model.Solution
+	Input  string // path to the input file
+	Limits model.Limits
 }
 
 // Runner runs solutions. Both the local and the docker implementation satisfy
@@ -53,11 +52,6 @@ type Local struct {
 	// so that a slow interpreter start does not look like a crash.
 	CPUPaddingMS int
 	MaxOutputB   int
-	// TimingSem, when non-nil, must have capacity one. A repeated timing run
-	// acquires it so that no other heavy child competes for cores while CPU time
-	// is measured; without it a measured timeout is a property of the load, not of
-	// the solution.
-	TimingSem chan struct{}
 	// CacheDir, when set, persists every conclusive run result keyed by the
 	// solution, the interpreter or compiler, the input bytes and the limits.
 	// The same input is run against every wrong solution of a task and the
@@ -341,67 +335,36 @@ func Launcher(base, lang string) string {
 		"exec " + PythonPath() + " \"$d/" + base + ".py\" \"$@\"\n"
 }
 
-// Run executes the solution `Repeats` times and keeps the cheapest run, which
-// is the most stable estimator of the true CPU cost under a noisy machine.
-// Conclusive results are served from CacheDir when the same solution already
-// ran on the same bytes under the same limits.
+// Run executes the solution once. Conclusive results are served from CacheDir
+// when the same solution already ran on the same bytes under the same limits.
 func (l *Local) Run(ctx context.Context, spec Spec) (model.RunResult, error) {
+	if ctx.Err() != nil {
+		return model.RunResult{}, ctx.Err()
+	}
 	if err := l.Prepare(ctx, spec.Sol); err != nil {
+		if ctx.Err() != nil {
+			return model.RunResult{}, ctx.Err()
+		}
 		return model.RunResult{Verdict: model.VerdictCE, Stderr: err.Error()}, nil
 	}
-	repeats := spec.Repeats
-	if repeats < 1 {
-		repeats = 1
-	}
-	cacheKey := l.cacheKey(spec, repeats)
+	cacheKey := l.cacheKey(spec)
 	if res, ok := l.cacheGet(cacheKey); ok {
 		return res, nil
 	}
-	if repeats > 1 && l.TimingSem != nil {
-		select {
-		case l.TimingSem <- struct{}{}:
-			defer func() { <-l.TimingSem }()
-		case <-ctx.Done():
-			return model.RunResult{}, ctx.Err()
-		}
+	res, err := l.runOnce(ctx, spec)
+	if err != nil {
+		return model.RunResult{}, err
 	}
-	best := model.RunResult{Verdict: model.VerdictError}
-	best.CPUms = 1 << 62
-	var last model.RunResult
-	var list []int64
-	for i := 0; i < repeats; i++ {
-		res, err := l.runOnce(ctx, spec)
-		if err != nil {
-			return model.RunResult{}, err
-		}
-		last = res
-		list = append(list, res.CPUms)
-		// A failure keeps its own timing: we never average away a TL.
-		if res.Verdict == model.VerdictTL {
-			res.CPUList = list
-			res.Runs = len(list)
-			l.cachePut(cacheKey, spec, res)
-			return res, nil
-		}
-		if res.CPUms < best.CPUms {
-			best = res
-		}
-	}
-	if best.CPUms == 1<<62 {
-		best = last
-	}
-	best.CPUList = list
-	best.Runs = len(list)
 	if ctx.Err() == nil {
-		l.cachePut(cacheKey, spec, best)
+		l.cachePut(cacheKey, spec, res)
 	}
-	return best, nil
+	return res, nil
 }
 
 // cacheKey identifies one execution: what ran, with which toolchain, on which
-// bytes, under which limits, how many times. Empty when the cache is off or
-// the input cannot be read, which simply skips the cache.
-func (l *Local) cacheKey(spec Spec, repeats int) string {
+// bytes and under which limits. Empty when the cache is off or the input
+// cannot be read, which simply skips the cache.
+func (l *Local) cacheKey(spec Spec) string {
 	if l.CacheDir == "" {
 		return ""
 	}
@@ -417,7 +380,7 @@ func (l *Local) cacheKey(spec Spec, repeats int) string {
 	case "cpp":
 		fmt.Fprintf(h, "g++=%s\n", strings.Join(CompileFlags("out", "src"), " "))
 	}
-	fmt.Fprintf(h, "limits=%d/%d/%d repeats=%d maxout=%d\n", spec.Limits.TimeMS, spec.Limits.TLMS, spec.Limits.MemoryMB, repeats, l.MaxOutputB)
+	fmt.Fprintf(h, "limits=%d/%d/%d maxout=%d\n", spec.Limits.TimeMS, spec.Limits.TLMS, spec.Limits.MemoryMB, l.MaxOutputB)
 	sum := sha256.Sum256([]byte(spec.Sol.Source))
 	fmt.Fprintf(h, "source=%x\n", sum)
 	sum = sha256.Sum256(input)
@@ -534,6 +497,9 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 		Stdout: stdout.String(),
 		Stderr: stderr.String(),
 		Wallms: wallms,
+	}
+	if ctx.Err() != nil {
+		return res, ctx.Err()
 	}
 	if cmd.ProcessState != nil {
 		res.CPUms = cmd.ProcessState.UserTime().Milliseconds() + cmd.ProcessState.SystemTime().Milliseconds()

@@ -80,6 +80,15 @@ func TestExportNamesFiles(t *testing.T) {
 		}
 	}
 	out := filepath.Join(dir, "submit")
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "stale.in"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, "notes.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	files, err := s.Export(out)
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +100,12 @@ func TestExportNamesFiles(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(out, want)); err != nil {
 			t.Fatalf("missing %s: %v", want, err)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(out, "stale.in")); !os.IsNotExist(err) {
+		t.Fatalf("stale submission input survived export: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "notes.txt")); err != nil {
+		t.Fatalf("export removed a non-input file: %v", err)
 	}
 }
 

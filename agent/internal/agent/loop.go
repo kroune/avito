@@ -41,6 +41,9 @@ type Loop struct {
 	// Hook receives every message of the conversation, which is how a run stays
 	// auditable after the fact.
 	Hook func(role, content string)
+	// Status returns changing task information to inject before the next model
+	// request, such as which sibling solutions have already been broken.
+	Status func() string
 }
 
 // Event is the outcome of one Step.
@@ -55,9 +58,10 @@ type Event struct {
 
 // Session is one conversation with the model, kept across verification rounds.
 type Session struct {
-	l    *Loop
-	msgs []llm.Message
-	used llm.Usage
+	l          *Loop
+	msgs       []llm.Message
+	used       llm.Usage
+	lastStatus string
 }
 
 // Usage reports the tokens consumed by the session so far.
@@ -111,6 +115,13 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 		if s.l.MaxInputTokens > 0 && s.used.InputTokens >= s.l.MaxInputTokens && turn > 0 {
 			ev.Err = fmt.Sprintf("token cap reached after %d turns", turn)
 			return ev, nil
+		}
+		if s.l.Status != nil {
+			if status := strings.TrimSpace(s.l.Status()); status != "" && status != s.lastStatus {
+				s.msgs = append(s.msgs, llm.Message{Role: "user", Content: status})
+				s.l.hook("status", status)
+				s.lastStatus = status
+			}
 		}
 		resp, err := s.l.LLM.Complete(ctx, s.msgs)
 		if err != nil {

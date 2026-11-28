@@ -66,7 +66,6 @@ func main() {
 		}
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
-	local.TimingSem = make(chan struct{}, 1)
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
 	specs := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
 	plain := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}

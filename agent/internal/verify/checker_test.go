@@ -31,6 +31,7 @@ func TestGateUsesCheckerForMultiAnswer(t *testing.T) {
 	// and therefore accepts the reference's own output in the self-check.
 	rejects := writeChecker(t, dir, "rejects.py", "import sys\nif open(sys.argv[2]).read() == open(sys.argv[3]).read():\n    print('same'); sys.exit(0)\nprint('row sums differ')\nsys.exit(1)\n")
 	broken := writeChecker(t, dir, "broken.py", "import sys\nprint('cannot decide')\nsys.exit(2)\n")
+	crashes := writeChecker(t, dir, "crashes.py", "raise ValueError('boom')\n")
 	// always rejects everything, including the reference's own output.
 	always := writeChecker(t, dir, "always.py", "import sys\nprint('row sums differ')\nsys.exit(1)\n")
 
@@ -45,6 +46,7 @@ func TestGateUsesCheckerForMultiAnswer(t *testing.T) {
 		{"checker rejects target", rejects, "7", true, "", "checker rejected target output: row sums differ"},
 		{"checker accepts target", accepts, "7", false, "checker accepts the target's output", ""},
 		{"checker errors", broken, "7", false, "checker failed: checker exited 2: cannot decide", ""},
+		{"checker crashes", crashes, "7", false, "checker failed: checker crashed", ""},
 		{"no checker path keeps refusal", "", "7", false, "without a checker", ""},
 		{"same answer never reaches the checker", rejects, "1", false, "same answer", ""},
 		{"checker that rejects the reference is distrusted", always, "7", false, "rejects the reference's own output", ""},
@@ -55,7 +57,7 @@ func TestGateUsesCheckerForMultiAnswer(t *testing.T) {
 				"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 				"1-1":       {Verdict: model.VerdictOK, Stdout: tc.got},
 			}}
-			g := &Gate{Runner: f, Repeats: 1, CheckerFor: func(model.Task) string { return tc.checker }}
+			g := &Gate{Runner: f, CheckerFor: func(model.Task) string { return tc.checker }}
 			task := testTask(model.AnswerMulti)
 			res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 			if err != nil {
@@ -91,7 +93,7 @@ func TestGateCheckerNotUsedForUniqueAnswers(t *testing.T) {
 		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 		"1-1":       {Verdict: model.VerdictOK, Stdout: "7"},
 	}}
-	g := &Gate{Runner: f, Repeats: 1, CheckerFor: func(model.Task) string { called = true; return "/nonexistent.py" }}
+	g := &Gate{Runner: f, CheckerFor: func(model.Task) string { called = true; return "/nonexistent.py" }}
 	task := testTask(model.AnswerUnique)
 	res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 	if err != nil {
@@ -114,7 +116,7 @@ func TestGateDistrustsCheckerAfterSelfCheckFailure(t *testing.T) {
 		"1-1":       {Verdict: model.VerdictOK, Stdout: "7"},
 	}}
 	var reported []string
-	g := &Gate{Runner: f, Repeats: 1, CheckerFor: func(model.Task) string { return always },
+	g := &Gate{Runner: f, CheckerFor: func(model.Task) string { return always },
 		OnCheckerFailure: func(t model.Task, input, reason string) { reported = append(reported, reason) }}
 	task := testTask(model.AnswerMulti)
 	res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)

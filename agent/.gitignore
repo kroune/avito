@@ -4,6 +4,6 @@
 # fetched material and run artifacts
 data/
 data-smoke/
-submit/
+/submit/
 # build
 /hackagent

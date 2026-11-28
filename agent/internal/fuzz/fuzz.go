@@ -1,8 +1,8 @@
 // Package fuzz is the harness-side tests generator: it drives the task spec's
 // generator profile by profile, seed by seed, and pushes every input through
 // the same gate as the model's inputs, against every wrong solution of the
-// task that has no proof yet. It costs no model tokens. Forensics over the
-// local proofs showed most of them were found by brute force the model wrote
+// task that has no server HACKED yet. It costs no model tokens. Forensics over
+// local candidates showed most of them were found by brute force the model wrote
 // by hand inside its turns; this package takes that work over, and the attack
 // prompt tells the model what was already covered.
 //
@@ -35,6 +35,9 @@ type Fuzzer struct {
 	Spec  *spec.Synth
 	Gate  *verify.Gate
 	Store *store.Store
+	// Solved reports only server-confirmed hacks in production. Without it the
+	// local-only test setup falls back to locally accepted candidates.
+	Solved func(taskID int, target string) bool
 	// Sched, when set, is acquired at fuzz priority around every gate check
 	// so that fuzz work never takes the slots reserved for the model's.
 	Sched   *sched.Scheduler
@@ -62,7 +65,7 @@ type Status struct {
 	tried    map[string]int            // reference-accepted inputs per profile
 	refFail  map[string]int            // reference failures per profile
 	survived map[string]map[string]int // target -> profile -> agreed with reference
-	proofs   map[string]string         // target -> profile that proved it
+	proofs   map[string]string         // target -> profile that produced a local candidate
 	skipped  map[string]string         // profile -> reason
 	running  bool
 	produced int
@@ -111,11 +114,11 @@ func (s *Status) Summary() string {
 	for t, p := range s.proofs {
 		proven = append(proven, t+"("+p+")")
 	}
-	return fmt.Sprintf("produced %d, reference-accepted %d [%s], reference failures %d, resynths %d, proofs %d %v",
+	return fmt.Sprintf("produced %d, reference-accepted %d [%s], reference failures %d, resynths %d, local candidates %d %v",
 		s.produced, tried, strings.Join(parts, " "), sumMap(s.refFail), s.resynths, len(s.proofs), proven)
 }
 
-// Counts returns the produced and reference-accepted input totals and proofs.
+// Counts returns produced/reference-accepted input totals and local candidates.
 func (s *Status) Counts() (produced, accepted, proofs int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -227,7 +230,7 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 
 			var targets []model.Solution
 			for _, w := range t.Wrong {
-				if _, proven := f.Store.Best(t.ID, w.Name); proven {
+				if f.isSolved(t.ID, w.Name) {
 					continue
 				}
 				if f.Store.MarkSeen(t.ID, w.Name, sha) {
@@ -358,7 +361,7 @@ func (f *Fuzzer) gateAll(ctx context.Context, t model.Task, st *Status, profile 
 			st.mu.Lock()
 			st.proofs[target.Name] = profile
 			st.mu.Unlock()
-			f.logf("[%d-%s] PROVEN by fuzz:%s seed %d: verdict=%s margin=%.2f size=%dB",
+			f.logf("[%d-%s] LOCAL CANDIDATE by fuzz:%s seed %d: verdict=%s margin=%.2f size=%dB",
 				t.ID, strings.TrimPrefix(target.Name, fmt.Sprintf("%d-", t.ID)), profile, seed,
 				cand.Evidence.TargetVerdict, cand.Evidence.Margin, cand.InputBytes)
 			continue
@@ -399,6 +402,14 @@ func (f *Fuzzer) resynth(ctx context.Context, t model.Task, st *Status, specPath
 	return newPath, true
 }
 
+func (f *Fuzzer) isSolved(taskID int, target string) bool {
+	if f.Solved != nil {
+		return f.Solved(taskID, target)
+	}
+	_, ok := f.Store.Best(taskID, target)
+	return ok
+}
+
 func (f *Fuzzer) skip(st *Status, t model.Task, profile, reason string) {
 	st.mu.Lock()
 	st.skipped[profile] = reason
@@ -435,7 +446,7 @@ func (f *Fuzzer) loadProfiles(ctx context.Context, specPath string) ([]string, e
 
 func (f *Fuzzer) allProven(t model.Task) bool {
 	for _, w := range t.Wrong {
-		if _, ok := f.Store.Best(t.ID, w.Name); !ok {
+		if !f.isSolved(t.ID, w.Name) {
 			return false
 		}
 	}

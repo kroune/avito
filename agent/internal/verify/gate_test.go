@@ -2,6 +2,7 @@ package verify
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +69,7 @@ func TestGateAcceptsTimeoutOnlyAboveMargin(t *testing.T) {
 				"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 				"1-1":       {Verdict: model.VerdictTL, CPUms: tc.cpu},
 			}}
-			g := &Gate{Runner: f, MinMargin: 1.4, Repeats: 1}
+			g := &Gate{Runner: f, MinMargin: 1.4}
 			res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 			if err != nil {
 				t.Fatal(err)
@@ -94,7 +95,7 @@ func TestGateAcceptsCrashes(t *testing.T) {
 			"1-correct": {Verdict: model.VerdictOK},
 			"1-1":       {Verdict: verdict, Stderr: "Traceback"},
 		}}
-		g := &Gate{Runner: f, Repeats: 1}
+		g := &Gate{Runner: f}
 		res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "case_handcrafted", dir)
 		if err != nil {
 			t.Fatal(err)
@@ -105,13 +106,78 @@ func TestGateAcceptsCrashes(t *testing.T) {
 	}
 }
 
+type cancelTargetRunner struct {
+	fakeRunner
+	cancel context.CancelFunc
+}
+
+func (r *cancelTargetRunner) Run(ctx context.Context, spec runner.Spec) (model.RunResult, error) {
+	if spec.Sol.Name == "1-1" {
+		r.cancel()
+	}
+	return r.fakeRunner.Run(ctx, spec)
+}
+
+func TestGateSkipsPairSolvedBeforeCheck(t *testing.T) {
+	dir := t.TempDir()
+	in := writeInput(t, dir, "1\n")
+	f := &fakeRunner{}
+	g := &Gate{Runner: f, AlreadyProven: func(int, string) bool { return true }}
+	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
+	if err != nil || res.Accepted || !strings.Contains(res.Reason, "already proven") {
+		t.Fatalf("solved pair must be discarded: result=%+v err=%v", res, err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("solved pair still ran solutions: %v", f.calls)
+	}
+}
+
+func TestGateSkipsTargetWhenPairIsSolvedDuringReference(t *testing.T) {
+	dir := t.TempDir()
+	in := writeInput(t, dir, "1\n")
+	f := &fakeRunner{byName: map[string]model.RunResult{"1-correct": {Verdict: model.VerdictOK}}}
+	checks := 0
+	g := &Gate{Runner: f, AlreadyProven: func(int, string) bool {
+		checks++
+		return checks > 1
+	}}
+	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
+	if err != nil || res.Accepted {
+		t.Fatalf("pair solved during reference produced a result: %+v %v", res, err)
+	}
+	if len(f.calls) != 1 || f.calls[0] != "1-correct" {
+		t.Fatalf("target must not run after the pair is solved: %v", f.calls)
+	}
+}
+
+func TestGateRejectsTargetResultAfterParentCancellation(t *testing.T) {
+	dir := t.TempDir()
+	in := writeInput(t, dir, "1\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &cancelTargetRunner{
+		fakeRunner: fakeRunner{byName: map[string]model.RunResult{
+			"1-correct": {Verdict: model.VerdictOK},
+			"1-1":       {Verdict: model.VerdictRE},
+		}},
+		cancel: cancel,
+	}
+	g := &Gate{Runner: f}
+	res, err := g.Check(ctx, testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("gate must return the parent cancellation, got result=%+v err=%v", res, err)
+	}
+	if res.Accepted {
+		t.Fatal("a target killed by parent cancellation produced a proof")
+	}
+}
+
 func TestGateRejectsReferenceFailure(t *testing.T) {
 	dir := t.TempDir()
 	in := writeInput(t, dir, "1\n")
 	f := &fakeRunner{byName: map[string]model.RunResult{
 		"1-correct": {Verdict: model.VerdictRE, Stderr: "IndexError"},
 	}}
-	g := &Gate{Runner: f, Repeats: 1}
+	g := &Gate{Runner: f}
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "case_handcrafted", dir)
 	if err != nil {
 		t.Fatal(err)
@@ -147,7 +213,7 @@ func TestGateAnswerModes(t *testing.T) {
 				"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 				"1-1":       {Verdict: model.VerdictOK, Stdout: tc.got},
 			}}
-			g := &Gate{Runner: f, Repeats: 1}
+			g := &Gate{Runner: f}
 			task := testTask(tc.mode)
 			res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 			if err != nil {
@@ -167,7 +233,7 @@ func TestGateSizeLimit(t *testing.T) {
 	dir := t.TempDir()
 	in := writeInput(t, dir, strings.Repeat("1 ", 100))
 	f := &fakeRunner{}
-	g := &Gate{Runner: f, Repeats: 1, MaxInputBytes: 10}
+	g := &Gate{Runner: f, MaxInputBytes: 10}
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +249,7 @@ func TestGateNormalisesOnlyWhatTheJudgeIgnores(t *testing.T) {
 	// they stay; CRLF and the trailing blank lines are the only changes.
 	in := writeInput(t, dir, "  1   2\t3\r\n4\r\n  \n\n")
 	f := &fakeRunner{byName: map[string]model.RunResult{"1-correct": {Verdict: model.VerdictOK}}}
-	g := &Gate{Runner: f, Repeats: 1}
+	g := &Gate{Runner: f}
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +293,7 @@ func TestGateRejectsJudgeForbiddenByteShapes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := writeInput(t, dir, tc.in)
 			f := &fakeRunner{}
-			g := &Gate{Runner: f, Repeats: 1}
+			g := &Gate{Runner: f}
 			res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 			if err != nil {
 				t.Fatal(err)
@@ -261,7 +327,7 @@ func TestCppMarginIsLooser(t *testing.T) {
 			"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 			"1-1":       {Verdict: model.VerdictTL, CPUms: tc.cpu},
 		}}
-		g := &Gate{Runner: f, Repeats: 1}
+		g := &Gate{Runner: f}
 		res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 		if err != nil {
 			t.Fatal(err)

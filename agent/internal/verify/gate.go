@@ -28,13 +28,15 @@ import (
 type Gate struct {
 	Runner runner.Runner
 
+	// AlreadyProven lets the caller discard work for a pair solved by another
+	// worker while this input was waiting or the reference was running.
+	AlreadyProven func(taskID int, target string) bool
+
 	// MinMargin raises the per-language calibrated margin; it never lowers it.
 	// It is the required ratio of the target's CPU time to the judge kill
 	// threshold for a timeout to count as proven. 1.0 means "just over the line",
 	// which is a coin flip on unknown hardware; 1.5 is a reasonable default.
 	MinMargin float64
-	// Repeats is the number of timed repetitions for the target solution.
-	Repeats int
 	// MaxInputBytes caps candidate size when the statement states a limit.
 	MaxInputBytes int
 
@@ -77,6 +79,12 @@ type Result struct {
 
 // Check validates one input file against one target solution.
 func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, inputPath, strategy, workDir string) (Result, error) {
+	if g.AlreadyProven != nil && g.AlreadyProven(t.ID, target.Name) {
+		return Result{Reason: "pair already proven"}, nil
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
 	raw, err := os.ReadFile(inputPath)
 	if err != nil {
 		return Result{}, err
@@ -129,9 +137,12 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		}
 	}
 
-	ref, err := g.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: canonPath, Limits: t.Limits, Repeats: 1})
+	ref, err := g.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: canonPath, Limits: t.Limits})
 	if err != nil {
 		return Result{}, err
+	}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
 	}
 	res.Candidate.Evidence.RefVerdict = ref.Verdict
 	res.Candidate.Evidence.RefCPUMs = ref.CPUms
@@ -147,23 +158,19 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		return res, nil
 	}
 
-	// The cheap pass runs once so that many candidates can be screened in
-	// parallel. Only a timeout is worth a slow, serialised timing pass: a timeout
-	// is the one verdict whose truth depends on the machine being quiet.
-	targetRes, err := g.Runner.Run(ctx, runner.Spec{Sol: target, Input: canonPath, Limits: t.Limits, Repeats: 1})
+	if g.AlreadyProven != nil && g.AlreadyProven(t.ID, target.Name) {
+		res.Reason = "pair already proven while the reference was running"
+		return res, nil
+	}
+	targetRes, err := g.Runner.Run(ctx, runner.Spec{Sol: target, Input: canonPath, Limits: t.Limits})
 	if err != nil {
 		return Result{}, err
 	}
-	if targetRes.Verdict == model.VerdictTL && g.Repeats > 1 {
-		repeats := g.Repeats
-		targetRes, err = g.Runner.Run(ctx, runner.Spec{Sol: target, Input: canonPath, Limits: t.Limits, Repeats: repeats})
-		if err != nil {
-			return Result{}, err
-		}
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
 	}
 	res.Candidate.Evidence.TargetVerdict = targetRes.Verdict
 	res.Candidate.Evidence.TargetCPUMs = targetRes.CPUms
-	res.Candidate.Evidence.TargetRepeat = targetRes.CPUList
 	tlms := t.Limits.TLMS
 	if tlms <= 0 {
 		tlms = t.Limits.TimeMS

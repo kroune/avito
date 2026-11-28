@@ -12,6 +12,7 @@
 //	hackagent gate      check a single input against a single solution
 //	hackagent report    summarise what is proven so far
 //	hackagent export    write submission files
+//	hackagent submit    automatically submit and poll countertests
 //	hackagent env       print effective configuration
 package main
 
@@ -46,6 +47,7 @@ import (
 	"hackagent/internal/sched"
 	"hackagent/internal/spec"
 	"hackagent/internal/store"
+	"hackagent/internal/submit"
 	"hackagent/internal/synth"
 	"hackagent/internal/validator"
 	"hackagent/internal/verify"
@@ -92,6 +94,8 @@ func main() {
 		err = cmdReport(os.Args[2:])
 	case "export":
 		err = cmdExport(os.Args[2:])
+	case "submit":
+		err = cmdSubmit(ctx, os.Args[2:])
 	case "env":
 		printEnv()
 	default:
@@ -115,6 +119,7 @@ func usage() {
   gate      check one input file against the wrong solutions of a task
   report    summarise the store
   export    write submission files
+  submit    export and automatically submit new countertests every 30 seconds; poll verdicts
   env       print configuration
 `)
 }
@@ -187,15 +192,20 @@ func cmdClassify(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		first := strings.ToLower(strings.TrimSpace(strings.SplitN(strings.TrimSpace(resp.Content), "\n", 2)[0]))
-		mode := model.AnswerUnique
-		if strings.HasPrefix(first, "multi") {
-			mode = model.AnswerMulti
-		}
+		mode := answerModeFromResponse(resp.Content)
 		modes[t.ID] = string(mode)
 		log.Printf("task %d: answer mode %s (%s)", t.ID, mode, strings.ReplaceAll(strings.TrimSpace(resp.Content), "\n", " / "))
 	}
 	return writeJSON(filepath.Join(*dir, "answer-modes.json"), modes)
+}
+
+func answerModeFromResponse(content string) model.AnswerMode {
+	first := strings.ToLower(strings.TrimSpace(strings.SplitN(strings.TrimSpace(content), "\n", 2)[0]))
+	if first == "unique" {
+		return model.AnswerUnique
+	}
+	// An unclear answer must keep the output checker in the verification path.
+	return model.AnswerMulti
 }
 
 func cmdRun(ctx context.Context, args []string) error {
@@ -224,6 +234,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	fuzzHead := fs.Duration("fuzz-head-start", 90*time.Second, "how long a task's pair workers wait for the fuzzer before their first model call")
 	slots := fs.Int("slots", 0, "runner slots shared by gate checks, 0 means NumCPU-1")
 	modelSlots := fs.Int("model-slots", 2, "slots reserved for model-assisted gate checks; the fuzzer only uses slots beyond these")
+	autoSubmit := fs.Bool("submit", false, "automatically submit new local candidates and poll server verdicts")
+	submitInterval := fs.Duration("submit-interval", 30*time.Second, "delay between automatic submission cycles")
 	fs.Parse(args)
 
 	tasks, err := fetch.LoadManifest(*dir)
@@ -238,26 +250,73 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 	}
 
+	runDir := *dir
+	if *label != "" {
+		runDir = filepath.Join(*dir, "exp", *label)
+	}
+	environment, err := runner.InspectEnvironment(ctx)
+	if err != nil {
+		return fmt.Errorf("inspect run environment: %w", err)
+	}
+	if err := writeJSON(filepath.Join(runDir, "environment.json"), environment); err != nil {
+		return err
+	}
 	client, err := newLLM(filepath.Join(*dir, "budget.json"))
 	if err != nil {
 		return err
 	}
-	breakersDir, workDir := filepath.Join(*dir, "breakers"), filepath.Join(*dir, "work")
-	if *label != "" {
-		breakersDir = filepath.Join(*dir, "exp", *label, "breakers")
-		workDir = filepath.Join(*dir, "exp", *label, "work")
-	}
+	breakersDir, workDir := filepath.Join(runDir, "breakers"), filepath.Join(runDir, "work")
 	st, err := store.Open(breakersDir)
 	if err != nil {
 		return err
+	}
+	if *autoSubmit {
+		if *submitInterval <= 0 {
+			return fmt.Errorf("submit interval must be positive")
+		}
+		token, err := submissionToken()
+		if err != nil {
+			return err
+		}
+		service, err := submit.New(submit.Config{
+			Server: submissionServerFromEnv(), Token: token,
+			InputDir: filepath.Join(runDir, "submit"), StateDir: filepath.Join(runDir, "submissions"),
+		})
+		if err != nil {
+			return err
+		}
+		submitCtx, stopSubmit := context.WithCancel(ctx)
+		defer stopSubmit()
+		go func() { _ = submissionWatch(submitCtx, st, service, *submitInterval) }()
+	}
+	var lifecycle *pipeline.Lifecycle
+	serverTracker := submit.NewTracker(filepath.Join(runDir, "submissions"))
+	syncServerStatus := func() {}
+	if *onlyPending {
+		lifecycle = pipeline.NewLifecycle()
+		lastStatusError := ""
+		syncServerStatus = func() {
+			view, err := serverTracker.View()
+			if err != nil {
+				if err.Error() != lastStatusError {
+					log.Printf("read server submission state: %v", err)
+					lastStatusError = err.Error()
+				}
+				return
+			}
+			lastStatusError = ""
+			applyServerHacks(view, tasks, lifecycle)
+		}
+		syncServerStatus()
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
 	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
 		return err
 	}
-	// One serialised lane for measured timing, everything else runs in parallel.
-	local.TimingSem = make(chan struct{}, 1)
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4}
+	gate := &verify.Gate{Runner: local, MinMargin: 1.4}
+	gate.AlreadyProven = func(taskID int, target string) bool {
+		return lifecycle != nil && lifecycle.IsSolved(taskID, target)
+	}
 	// A checker that rejects the reference's own output is logged next to
 	// the checker and distrusted by the gate for the rest of the run.
 	gate.OnCheckerFailure = func(t model.Task, inputPath, reason string) {
@@ -282,6 +341,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		SkipProven:    *onlyPending,
 		NoCrossGate:   *noCross,
 		Sched:         scheduler,
+		Lifecycle:     lifecycle,
 		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
 	}
 
@@ -293,6 +353,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		sol model.Solution
 	}
 	var jobs []job
+	serverSolvedSelected := 0
 	for _, t := range tasks {
 		if len(taskSel) > 0 && !taskSel[t.ID] {
 			continue
@@ -302,15 +363,18 @@ func cmdRun(ctx context.Context, args []string) error {
 			if len(solSel) > 0 && !solSel[solutionNumber(t.ID, sol.Name)] {
 				continue
 			}
-			if *onlyPending {
-				if _, ok := st.Best(t.ID, sol.Name); ok {
-					continue
-				}
+			if lifecycle != nil && lifecycle.IsSolved(t.ID, sol.Name) {
+				serverSolvedSelected++
+				continue
 			}
 			jobs = append(jobs, job{t: t, sol: sol})
 		}
 	}
 	if len(jobs) == 0 {
+		if serverSolvedSelected > 0 {
+			log.Printf("all %d selected solutions are already hacked on the server", serverSolvedSelected)
+			return nil
+		}
 		return fmt.Errorf("no pairs selected")
 	}
 
@@ -416,6 +480,23 @@ func cmdRun(ctx context.Context, args []string) error {
 		opts.SpecFor = specs.Cached
 	}
 
+	serverCtx, stopServerWatch := context.WithCancel(ctx)
+	defer stopServerWatch()
+	if lifecycle != nil {
+		go func() {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-serverCtx.Done():
+					return
+				case <-ticker.C:
+					syncServerStatus()
+				}
+			}
+		}()
+	}
+
 	// One fuzzer goroutine per task with a spec. Pair workers of that task
 	// wait for its head start before the first model call; the fuzzer keeps
 	// running in the background until the run ends or every pair is proven.
@@ -426,7 +507,10 @@ func cmdRun(ctx context.Context, args []string) error {
 	var fuzzer *fuzz.Fuzzer
 	if *useFuzz && specs != nil {
 		fuzzer = &fuzz.Fuzzer{Spec: specs, Gate: gate, Store: st, Sched: scheduler, WorkDir: workDir,
-			MaxInputs: *fuzzMax, HeadStart: *fuzzHead, Resynth: specs.Resynth, Logf: log.Printf}
+			MaxInputs: *fuzzMax, HeadStart: *fuzzHead, Resynth: specs.Resynth, Logf: log.Printf,
+			Solved: func(taskID int, target string) bool {
+				return lifecycle != nil && lifecycle.IsSolved(taskID, target)
+			}}
 		opts.FuzzStatus = func(t model.Task, target model.Solution) *prompts.FuzzStatus {
 			return fuzzer.Status(t.ID).Snapshot(target.Name)
 		}
@@ -454,7 +538,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	sem := make(chan struct{}, *workers)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	found, failed := 0, 0
+	confirmed, candidates, failed := 0, 0, 0
 	var inTok, outTok int
 	var hinted int
 	started := time.Now()
@@ -473,8 +557,12 @@ func cmdRun(ctx context.Context, args []string) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if res.Found {
-				found++
-			} else {
+				confirmed++
+			}
+			if res.CandidateReady {
+				candidates++
+			}
+			if !res.Found && !res.CandidateReady {
 				failed++
 			}
 			inTok += res.InTokens
@@ -485,7 +573,7 @@ func cmdRun(ctx context.Context, args []string) error {
 			if res.Err != nil {
 				log.Printf("[%s] stopped: %v", res.Target, res.Err)
 			}
-			log.Printf("progress: proven %d, not proven %d of %d", found, failed, len(jobs))
+			log.Printf("progress: server hacks %d, new local candidates %d, no candidate %d of %d", confirmed, candidates, failed, len(jobs))
 		}(j)
 	}
 	wg.Wait()
@@ -509,8 +597,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	// Gate is not safe to share mutable limits across goroutines in general;
 	// setting it once per run is fine because every task in this contest has the
 	// same limits.
-	log.Printf("done: proven %d, not proven %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d, lint=%v, fuzz proofs during the run %d",
-		found, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted, *lint, fuzzProofs)
+	log.Printf("done: server hacks %d, new local candidates %d, no candidate %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d, lint=%v, fuzz candidates during the run %d",
+		confirmed, candidates, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted, *lint, fuzzProofs)
 	return nil
 }
 
@@ -734,7 +822,7 @@ func cmdGate(ctx context.Context, args []string) error {
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
 	vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
 	ss := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB, CheckerFor: synth.Cached}
+	gate := &verify.Gate{Runner: local, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB, CheckerFor: synth.Cached}
 	gate.ValidatorFor, gate.Validate = validatorChain(ss, vs)
 	var st *store.Store
 	if *keep {
@@ -779,9 +867,14 @@ func cmdReport(args []string) error {
 	dir := fs.String("dir", "data", "data directory")
 	label := fs.String("label", "", "experiment label, see run -label")
 	fs.Parse(args)
-	breakersDir := filepath.Join(*dir, "breakers")
+	runDir := *dir
 	if *label != "" {
-		breakersDir = filepath.Join(*dir, "exp", *label, "breakers")
+		runDir = filepath.Join(*dir, "exp", *label)
+	}
+	breakersDir := filepath.Join(runDir, "breakers")
+	serverView, err := submit.NewTracker(filepath.Join(runDir, "submissions")).View()
+	if err != nil {
+		return fmt.Errorf("read server submission state: %w", err)
 	}
 	st, err := store.Open(breakersDir)
 	if err != nil {
@@ -804,18 +897,24 @@ func cmdReport(args []string) error {
 	if raw, err := os.ReadFile(filepath.Join(breakersDir, "fuzz-status.json")); err == nil {
 		_ = json.Unmarshal(raw, &fuzzStatus)
 	}
-	total, totalFuzz := 0, 0
+	total, totalFuzz, totalServer := 0, 0, 0
 	for id := 1; id <= 10; id++ {
 		m := byTask[id]
 		total += len(m)
-		nfuzz := 0
+		nfuzz, serverHacked := 0, 0
+		for name := range m {
+			if serverView.Hacked(model.SubmissionPair(id, name)) {
+				serverHacked++
+			}
+		}
+		totalServer += serverHacked
 		for _, c := range m {
 			if strings.HasPrefix(c.Strategy, "fuzz:") {
 				nfuzz++
 			}
 		}
 		totalFuzz += nfuzz
-		fmt.Printf("task %2d: %d/5 proven (%d by fuzzer)", id, len(m), nfuzz)
+		fmt.Printf("task %2d: %d/5 server hacks; %d/5 local candidates (%d by fuzzer)", id, serverHacked, len(m), nfuzz)
 		names := make([]string, 0, len(m))
 		for name := range m {
 			names = append(names, name)
@@ -829,14 +928,14 @@ func cmdReport(args []string) error {
 			}
 		}
 		if fs, ok := fuzzStatus[strconv.Itoa(id)]; ok {
-			fmt.Printf("  [fuzz: %v produced, %v reference-accepted, %v proofs in the last run]", fs["produced"], fs["accepted"], fs["proofs"])
+			fmt.Printf("  [fuzz: %v produced, %v reference-accepted, %v local candidates in the last run]", fs["produced"], fs["accepted"], fs["proofs"])
 		}
 		fmt.Println()
 	}
-	fmt.Printf("total %d/50, %d by the fuzzer, %d by model strategies (incl. cross-gate)\n\n", total, totalFuzz, total-totalFuzz)
+	fmt.Printf("total: %d/50 server hacks; %d/50 local candidates (%d by the fuzzer, %d by model strategies incl. cross-gate)\n\n", totalServer, total, totalFuzz, total-totalFuzz)
 
-	// Contribution of each strategy and each diagnosed bug class, plus the
-	// cost of a proof. These are the numbers the error analysis is built on.
+	// Contribution of each strategy and diagnosed bug class to local candidates,
+	// plus their cost. Only the server counters above are final hack results.
 	byStrategy := map[string]int{}
 	byClass := map[string]int{}
 	missedByClass := map[string]int{}
@@ -853,26 +952,24 @@ func cmdReport(args []string) error {
 		}
 		all, _ := st.LoadAll(id)
 		for _, c := range all {
-			if !c.Accepted && c.Strategy == "none" {
-				if _, proven := byTask[id][c.Target]; !proven {
-					missedByClass[c.BugClass]++
-				}
+			if !c.Accepted && c.Strategy == "none" && !serverView.Hacked(model.SubmissionPair(id, c.Target)) {
+				missedByClass[c.BugClass]++
 			}
 		}
 	}
-	fmt.Println("proofs by model strategy:")
+	fmt.Println("local candidates by model strategy:")
 	for _, k := range sortedKeys(byStrategy) {
 		if !strings.HasPrefix(k, "fuzz:") {
 			fmt.Printf("  %-22s %d\n", k, byStrategy[k])
 		}
 	}
-	fmt.Println("proofs by fuzzer profile:")
+	fmt.Println("local candidates by fuzzer profile:")
 	for _, k := range sortedKeys(byStrategy) {
 		if strings.HasPrefix(k, "fuzz:") {
 			fmt.Printf("  %-22s %d\n", strings.TrimPrefix(k, "fuzz:"), byStrategy[k])
 		}
 	}
-	fmt.Println("proofs by diagnosed bug class:")
+	fmt.Println("local candidates by diagnosed bug class:")
 	for _, k := range sortedKeys(byClass) {
 		fmt.Printf("  %-22s %d\n", k, byClass[k])
 	}
@@ -883,11 +980,11 @@ func cmdReport(args []string) error {
 		}
 	}
 	if proofs > 0 {
-		fmt.Printf("cost per proof: %d in / %d out tokens, %.0fs wall (pairs with recorded usage; fuzz and cross proofs cost 0 tokens)\n",
+		fmt.Printf("cost per local candidate: %d in / %d out tokens, %.0fs wall (pairs with recorded usage; fuzz and cross candidates cost 0 tokens)\n",
 			tokIn/int64(proofs), tokOut/int64(proofs), float64(elapsed)/1000/float64(proofs))
 	}
 	if model := proofs - totalFuzz; model > 0 {
-		fmt.Printf("cost per model proof: %d in / %d out tokens\n", tokIn/int64(model), tokOut/int64(model))
+		fmt.Printf("cost per model candidate: %d in / %d out tokens\n", tokIn/int64(model), tokOut/int64(model))
 	}
 	return nil
 }
@@ -1059,7 +1156,6 @@ func cmdRecheck(ctx context.Context, args []string) error {
 		return err
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
-	local.TimingSem = make(chan struct{}, 1)
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers"), Logf: log.Printf}
 	log.Printf("python: %s", runner.PythonPath())
@@ -1068,7 +1164,7 @@ func cmdRecheck(ctx context.Context, args []string) error {
 		if len(sel) > 0 && !sel[t.ID] {
 			continue
 		}
-		gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: t.Limits.MaxInputB, CheckerFor: synth.Cached}
+		gate := &verify.Gate{Runner: local, MinMargin: 1.4, MaxInputBytes: t.Limits.MaxInputB, CheckerFor: synth.Cached}
 		if *useValidators {
 			vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
 			ss := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
@@ -1253,7 +1349,6 @@ func cmdJudge(ctx context.Context, args []string) error {
 		}
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
-	local.TimingSem = make(chan struct{}, 1)
 	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
 		return err
 	}

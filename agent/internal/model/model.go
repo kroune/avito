@@ -5,7 +5,11 @@
 // metadata and read back by the final selector.
 package model
 
-import "time"
+import (
+	"strconv"
+	"strings"
+	"time"
+)
 
 // Limits are the per-problem resource limits as published by the contest.
 type Limits struct {
@@ -95,10 +99,6 @@ type RunResult struct {
 	// PeakRSSMB is the maximum resident set size of the child in MiB, 0 when
 	// the platform does not report it.
 	PeakRSSMB int64
-	// CPUList holds every measured run when the runner repeats a timing pass.
-	CPUList []int64
-	// Runs counts how many times the solution was executed.
-	Runs int
 }
 
 // Evidence is what a candidate is allowed to claim: it is the proof record
@@ -107,7 +107,6 @@ type RunResult struct {
 type Evidence struct {
 	RefCPUMs      int64   `json:"ref_cpu_ms"`
 	TargetCPUMs   int64   `json:"target_cpu_ms"`
-	TargetRepeat  []int64 `json:"target_cpu_samples,omitempty"`
 	RefVerdict    Verdict `json:"ref_verdict"`
 	TargetVerdict Verdict `json:"target_verdict"`
 	Margin        float64 `json:"margin"`       // target cpu / tl threshold
@@ -151,6 +150,12 @@ type Candidate struct {
 	Strategies int       `json:"strategies_tried,omitempty"`
 	ElapsedMS  int64     `json:"elapsed_ms,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
+}
+
+// SubmissionPair returns the contest's task-solution identifier for a target.
+func SubmissionPair(taskID int, target string) string {
+	prefix := strconv.Itoa(taskID) + "-"
+	return prefix + strings.TrimPrefix(target, prefix)
 }
 
 // Pair identifies one unit of work: a task and one of its broken solutions.

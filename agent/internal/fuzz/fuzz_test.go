@@ -72,7 +72,7 @@ func setup(t *testing.T, run *fakeRunner) (*Fuzzer, *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate := &verify.Gate{Runner: run, Repeats: 1, MinMargin: 1.4, ValidatorFor: sp.Cached, Validate: spec.Validate}
+	gate := &verify.Gate{Runner: run, MinMargin: 1.4, ValidatorFor: sp.Cached, Validate: spec.Validate}
 	f := &Fuzzer{Spec: sp, Gate: gate, Store: st, WorkDir: filepath.Join(dir, "work"), MaxInputs: 40, HeadStart: 50 * time.Millisecond, Logf: t.Logf, Sched: sched.New(2, 1)}
 	return f, st
 }

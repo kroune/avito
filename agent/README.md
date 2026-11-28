@@ -29,13 +29,14 @@ observed, so the burden of proof sits on local evidence.
    input through the gate. A feedback round reports the results to the same
    session, up to `-rounds` times.
 5. Every input the reference accepts is also run against the task's other
-   wrong solutions that have no proof yet (cross-gating); a pair proven this way
-   is skipped by its own worker.
-6. The first accepted candidate per pair is stored with its evidence.
+   wrong solutions that have no server-confirmed hack yet (cross-gating).
+6. Every locally accepted candidate is stored with its evidence and queued for
+   submission. Only a server `HACKED` verdict marks a pair solved and stops its
+   workers; `NOT_HACKED` and `INVALID_TEST` move the next candidate forward.
 
 Before any of this, a harness-side fuzzer per task draws inputs from the
 task spec (below) profile by profile and runs them through the same gate
-against every unproven wrong solution of the task, token-free. The pair
+against every wrong solution without a server-confirmed hack, token-free. The pair
 workers of a task wait `-fuzz-head-start` for it, then run alongside it; the
 attack prompt shows the model what the fuzzer already covered so it does not
 write its own brute-force loops.
@@ -46,12 +47,13 @@ per step, rounds per strategy, strategies per pair, `-pair-tokens` and
 
 ## The gate (`internal/verify`)
 
-Accepts an input only when: the synthesised validator accepts it; the reference
-runs OK; and the target fails with a verdict the judge counts. A timeout needs
+Produces a submission candidate only when: the synthesised validator accepts
+the input; the reference runs OK; and the target fails with a verdict the judge
+counts. This local acceptance is not a final hack result. A timeout needs
 CPU time of at least the per-language margin of `internal/verify/speed.go`
-(0.65 × the kill threshold for C++, 2.11 × for Python), measured on a
-serialised timing lane with repeats, because CPU time moves by tens of percent
-under load. `MinMargin` only raises that margin. The two numbers come from the
+(0.65 × the kill threshold for C++, 2.11 × for Python), measured on one local
+run. The contest server remains the final authority for TL, so the harness does
+not repeat timing runs. `MinMargin` only raises that margin. The two numbers come from the
 judge's own verdict history: solutions whose local cost was identical were
 answered both "Удачный взлом (TL)" and "Неудачный взлом", and at such a
 straddle the judge's run lands exactly on the limit, so the ratio of the
@@ -106,19 +108,19 @@ fuzz work never delays a session that is waiting on its verification.
 ## Caches
 
 `data/build` holds compiled binaries by source hash and `data/build/runcache`
-every conclusive run result keyed by solution, toolchain, input bytes, limits
-and repeat count. Harness failures and starved timeouts are never cached. The
+every conclusive run result keyed by solution, toolchain, input bytes and limits. Harness failures and starved timeouts are never cached. The
 same input is run against up to six programs, so the reference runs once.
 
 ## Layout
 
 ```
-cmd/hackagent        CLI: fetch, classify, run, checker, validator, spec, gate, recheck, report, export, env
+cmd/hackagent        CLI: fetch, classify, run, checker, validator, spec, gate, recheck, report, export, submit, env
 internal/model       shared records; Candidate carries the proof it earned
 internal/fetch       scrapes the cabinet
 internal/runner      compile, run, classify WA/TL/RE/ML/CE, CPU time, result cache
 internal/verify      the gate
-internal/store       append-only proof records, concurrent-safe, export
+internal/store       append-only local candidate records, concurrent-safe, export
+internal/submit      real contest upload/polling with resumable per-input state
 internal/agent       text-protocol tool loop with a scratch workspace
 internal/llm         OpenAI-compatible client with the token budget governor
 internal/prompts     strategy catalog and prompt builders
@@ -126,7 +128,7 @@ internal/synth       generate-and-validate loop shared by checker, validator and
 internal/spec        task spec: speclib (strict reader, seeded generator), floor, failure history
 internal/fuzz        harness-side tests generator over the spec, feeds reference failures back
 internal/sched       runner slots with a reserve for model-assisted gate checks
-internal/pipeline    per-pair orchestration, cross-gating
+internal/pipeline    per-pair orchestration, cross-gating, cancellation after server HACKED
 eval/baseline.go     the one-request baseline, same gate
 ```
 
@@ -138,11 +140,13 @@ echo -n '<hc_session>' > .hack_cookie
 go run ./cmd/hackagent fetch
 go run ./cmd/hackagent classify
 go run ./cmd/hackagent spec -task 3                       # task spec, cached under data/specs
-go run ./cmd/hackagent run -tasks 1 -solutions 1,2 -workers 2
+go run ./cmd/hackagent run -tasks 1 -solutions 1,2 -workers 2 -submit
 go run ./cmd/hackagent report
 go run ./cmd/hackagent gate -task 3 -input some.in        # against all five wrong solutions
 go run ./cmd/hackagent recheck                             # re-gate every proof under the current environment
 go run ./cmd/hackagent export -out submit
+go run ./cmd/hackagent submit                             # export, submit and poll every 30 s
+go run ./cmd/hackagent submit -once                       # one submission cycle
 go run ./cmd/hackagent judge -in submit                    # replay the judge locally on every file
 go run ./cmd/hackagent judge -serve :8714                  # same judge behind the cabinet's endpoint
 ```
@@ -168,8 +172,16 @@ the blank-run cap and the digit-length rule below.
 Configuration is read from the environment with `.env.local` as fallback:
 `HACK_LLM_PROFILE` (`contest` for the hosted Qwen, `nessy` for the local dev
 model), `HACK_TEAM_KEY`, `HACK_COOKIE`, `HACK_PYTHON` (a stock CPython 3.11+;
-Apple's 3.9 hides real crashes), `HACK_BUDGET_*` caps. Nothing here submits
-anything; `export` writes files.
+Apple's 3.9 hides real crashes), `HACK_BUDGET_*` caps. `run` writes an
+`environment.json` manifest with Python, g++, OS/architecture and compile flags.
+
+`submit` uses `HACK_TOKEN` (or `HACK_TEAM_KEY`/`HACK_TOKEN_FILE`) and
+`HACK_SERVER`, sends new exported inputs through the real `/api/v1/submissions`
+API every 30 seconds and stores responses under `data/submissions/`.
+`run -submit` starts the same loop inside the agent. There is at most one
+`PENDING` input per wrong solution; further local candidates remain queued.
+The server state is the only source of solved status used by `run`, Gate,
+fuzzer, cross-gating, `report` and LLM cancellation.
 
 Flags, their measured effect and where the raw data lives: `EXPERIMENTS.md`.
 

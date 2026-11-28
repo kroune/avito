@@ -51,10 +51,9 @@ func TestSmokeAgainstRealModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	local := runner.NewLocal(filepath.Join(dir, "build"), os.TempDir())
-	local.TimingSem = make(chan struct{}, 1)
 	opts := &Options{
 		WorkDir:       filepath.Join(dir, "work"),
-		Gate:          &verify.Gate{Runner: local, Repeats: 1, MinMargin: 1.4},
+		Gate:          &verify.Gate{Runner: local, MinMargin: 1.4},
 		Store:         st,
 		LLM:           client,
 		MaxSeeds:      3,

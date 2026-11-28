@@ -1,11 +1,9 @@
 // Package pipeline wires the pieces together: for one (problem, broken
 // solution) pair it asks the model for an artifact, samples that artifact into
-// candidate inputs, pushes every candidate through the gate and keeps whatever
-// is proven.
+// candidate inputs, pushes every candidate through the gate and stores local
+// candidates for submission. Only a server HACKED marks a pair solved.
 //
-// Two properties matter and are enforced here rather than by convention:
-// the model is called a constant number of times per pair, and every candidate
-// that reaches the store carries the proof that got it there.
+// Every stored candidate carries the local evidence that got it there.
 package pipeline
 
 import (
@@ -60,8 +58,8 @@ type Options struct {
 	MaxStrategies int // strategies tried per pair
 	PairBudget    time.Duration
 	GenTimeout    time.Duration
-	// SkipProven stops a pair as soon as the store holds a proof for it, which
-	// happens when another worker's candidate cross-gated onto this pair.
+	// SkipProven stops a pair only after the server has accepted a hack for it.
+	// Local candidates alone do not close the work.
 	SkipProven bool
 	// NoCrossGate switches off trying every reference-accepted candidate
 	// against the task's other wrong solutions (ablation).
@@ -77,7 +75,10 @@ type Options struct {
 	// FuzzStatus, when set, returns the fuzzer's snapshot for the attack
 	// prompt of one pair; nil means no fuzzer ran.
 	FuzzStatus func(t model.Task, target model.Solution) *prompts.FuzzStatus
-	Logf       func(format string, args ...any)
+	// Lifecycle cancels a pair worker after a server HACKED and gives the
+	// remaining sessions the changing solved set.
+	Lifecycle *Lifecycle
+	Logf      func(format string, args ...any)
 }
 
 // gateCheck runs one gate check at model priority.
@@ -115,23 +116,29 @@ func (o *Options) defaults() {
 	}
 }
 
-// PairResult reports what happened for one pair.
+// PairResult reports what happened for one pair. Found is reserved for a
+// server-confirmed hack; CandidateReady means only that a new local candidate
+// passed the gate and was stored for submission.
 type PairResult struct {
-	TaskID    int
-	Target    string
-	Found     bool
-	Strategy  string
-	Attempts  int
-	Rounds    int
-	InTokens  int
-	OutTokens int
-	Hints     bool // compiler diagnostics were non-empty and shown to the model
-	Lint      bool // buffer table and sanitizer evidence were enabled
-	Err       error
+	TaskID         int
+	Target         string
+	Found          bool
+	CandidateReady bool
+	Strategy       string
+	Attempts       int
+	Rounds         int
+	InTokens       int
+	OutTokens      int
+	Hints          bool // compiler diagnostics were non-empty and shown to the model
+	Lint           bool // buffer table and sanitizer evidence were enabled
+	Err            error
 }
 
 // RunPair attacks one broken solution and returns the accepted candidate.
 func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solution) PairResult {
+	// Defaults are pair-local: workers share the configuration pointer.
+	options := *o
+	o = &options
 	o.defaults()
 	res := PairResult{TaskID: t.ID, Target: target.Name}
 	ctx, cancel := context.WithTimeout(ctx, o.PairBudget)
@@ -140,6 +147,10 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	if c, ok := o.provenMeanwhile(t, target); ok {
 		res.Found, res.Strategy = true, c.Strategy
 		return res
+	}
+	if o.Lifecycle != nil {
+		ctx, cancel = o.Lifecycle.Bind(ctx, t.ID, target.Name)
+		defer cancel()
 	}
 
 	// Both programs must build before a single model token is spent: a CE
@@ -179,13 +190,13 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 		t.ID, shortName(t.ID, target.Name), triage.BugClass, triage.Confidence, planNames(plan), triage.Hypothesis)
 	started := time.Now()
 	for i, st := range plan {
-		if ctx.Err() != nil {
-			res.Err = ctx.Err()
-			return res
-		}
 		if c, ok := o.provenMeanwhile(t, target); ok {
 			o.logf("[%d-%s] proven meanwhile via %s, %d strategies left untried", t.ID, shortName(t.ID, target.Name), c.Strategy, len(plan)-i)
 			res.Found, res.Strategy = true, c.Strategy
+			return res
+		}
+		if ctx.Err() != nil {
+			res.Err = ctx.Err()
 			return res
 		}
 		if o.PairTokens > 0 && res.InTokens >= o.PairTokens {
@@ -208,7 +219,7 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			res.Err = err
 		}
 		if ok {
-			res.Found = true
+			res.CandidateReady = true
 			res.Strategy = st.Name
 			cand.Strategy = st.Name
 			cand.BugClass = triage.BugClass
@@ -222,11 +233,29 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			if err := o.Store.Append(cand); err != nil {
 				res.Err = err
 			}
-			o.logf("[%d-%s] PROVEN via %s: verdict=%s margin=%.2f size=%dB",
+			o.logf("[%d-%s] LOCAL CANDIDATE via %s: verdict=%s margin=%.2f size=%dB",
 				t.ID, shortName(t.ID, target.Name), st.Name,
 				cand.Evidence.TargetVerdict, cand.Evidence.Margin, cand.InputBytes)
-			return res
+			if o.Lifecycle == nil {
+				return res
+			}
+			if o.Lifecycle.IsSolved(t.ID, target.Name) {
+				res.Found = true
+				return res
+			}
+			// No server verdict yet: keep producing distinct alternatives while
+			// this pair still has strategy and token budget.
+			continue
 		}
+	}
+	if c, ok := o.provenMeanwhile(t, target); ok {
+		res.Found, res.Strategy = true, c.Strategy
+		return res
+	}
+	if res.CandidateReady {
+		o.logf("[%d-%s] local candidates stored; waiting for a server verdict after %d attempts and %d/%d tokens",
+			t.ID, shortName(t.ID, target.Name), res.Attempts, res.InTokens, res.OutTokens)
+		return res
 	}
 	o.logf("[%d-%s] nothing proven after %d attempts, %d strategies, %d/%d tokens",
 		t.ID, shortName(t.ID, target.Name), res.Attempts, len(plan), res.InTokens, res.OutTokens)
@@ -295,6 +324,12 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 		MaxInputTokens: tokenCap,
 		Log:            o.Logf,
 		Hook:           agent.TranscriptHook(filepath.Join(dir, "transcript.jsonl")),
+		Status: func() string {
+			if o.Lifecycle == nil {
+				return ""
+			}
+			return o.Lifecycle.Status(t.ID, target.Name)
+		},
 	}
 	sess := agent.NewSession(loop, prompts.System(), prompts.AttackWith(t, target, st, fz))
 
@@ -308,6 +343,12 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 		reports, cand, found := o.verifyRound(ctx, t, target, st, ws, ev)
 		attempts += len(reports)
 		if found {
+			if err != nil {
+				return model.Candidate{}, false, attempts, rounds, usage, err
+			}
+			if ctx.Err() != nil {
+				return model.Candidate{}, false, attempts, rounds, usage, ctx.Err()
+			}
 			return cand, true, attempts, rounds, usage, nil
 		}
 		if err != nil || ctx.Err() != nil {
@@ -456,18 +497,19 @@ func (o *Options) persistInput(t model.Task, target model.Solution, cand model.C
 	return o.Store.KeepInput(t.ID, target.Name, cand)
 }
 
-// provenMeanwhile reports a proof the store already holds for the pair, which
-// is how a worker learns that a cross-gated candidate of another pair has done
-// its job.
+// provenMeanwhile reports a server HACKED observed by the lifecycle watcher.
 func (o *Options) provenMeanwhile(t model.Task, target model.Solution) (model.Candidate, bool) {
 	if !o.SkipProven {
 		return model.Candidate{}, false
 	}
-	return o.Store.Best(t.ID, target.Name)
+	if o.Lifecycle != nil && o.Lifecycle.IsSolved(t.ID, target.Name) {
+		return model.Candidate{TaskID: t.ID, Target: target.Name, Strategy: "server_hacked", Accepted: true}, true
+	}
+	return model.Candidate{}, false
 }
 
 // crossGate runs one reference-accepted input against every other wrong
-// solution of the task that has no proof yet and stores whatever it breaks.
+// solution of the task that has no server HACKED and stores local candidates.
 // One input hacked three of the five task-3 solutions on the judge; the model
 // never has to be asked for an input it has already produced.
 func (o *Options) crossGate(ctx context.Context, t model.Task, origin model.Solution, st prompts.Strategy, inputPath, workDir string) {
@@ -481,7 +523,7 @@ func (o *Options) crossGate(ctx context.Context, t model.Task, origin model.Solu
 		if other.Name == origin.Name || ctx.Err() != nil {
 			continue
 		}
-		if _, proven := o.Store.Best(t.ID, other.Name); proven {
+		if _, proven := o.provenMeanwhile(t, other); proven {
 			continue
 		}
 		if !o.Store.MarkSeen(t.ID, other.Name, sha) {
@@ -504,7 +546,7 @@ func (o *Options) crossGate(ctx context.Context, t model.Task, origin model.Solu
 			o.logf("[%d-%s] cross-gate store: %v", t.ID, shortName(t.ID, other.Name), err)
 			continue
 		}
-		o.logf("[%d-%s] PROVEN by cross-gate from %s via %s: verdict=%s margin=%.2f size=%dB",
+		o.logf("[%d-%s] LOCAL CANDIDATE by cross-gate from %s via %s: verdict=%s margin=%.2f size=%dB",
 			t.ID, shortName(t.ID, other.Name), origin.Name, st.Name,
 			cand.Evidence.TargetVerdict, cand.Evidence.Margin, cand.InputBytes)
 	}

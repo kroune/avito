@@ -150,7 +150,7 @@ func (j *Judge) judge(ctx context.Context, t model.Task, target model.Solution, 
 		}
 	}
 
-	ref, err := j.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: in, Limits: t.Limits, Repeats: 1})
+	ref, err := j.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: in, Limits: t.Limits})
 	if err != nil {
 		res.Verdict = VerdictInvalid
 		res.Detail = "reference did not run: " + err.Error()
@@ -162,7 +162,7 @@ func (j *Judge) judge(ctx context.Context, t model.Task, target model.Solution, 
 		return res
 	}
 
-	got, err := j.Runner.Run(ctx, runner.Spec{Sol: target, Input: in, Limits: t.Limits, Repeats: 1})
+	got, err := j.Runner.Run(ctx, runner.Spec{Sol: target, Input: in, Limits: t.Limits})
 	if err != nil {
 		res.Verdict = VerdictInvalid
 		res.Detail = "target did not run: " + err.Error()

@@ -63,7 +63,7 @@ func main() {
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), os.TempDir())
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, CheckerFor: synth.Cached}
+	gate := &verify.Gate{Runner: local, MinMargin: 1.4, CheckerFor: synth.Cached}
 
 	sel := map[int]bool{}
 	for _, p := range strings.Split(*taskIDs, ",") {

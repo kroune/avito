@@ -224,7 +224,8 @@ func Run(ctx context.Context, checkerPath, inputPath, refOut, targetOut string) 
 	stdout.limit, stderr.limit = 16<<10, 16<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
-	reason = reasonOf(stdout.String(), stderr.String())
+	stderrText := stderr.String()
+	reason = reasonOf(stdout.String(), stderrText)
 
 	if cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		return false, reason, fmt.Errorf("checker timed out after %s", runTimeout)
@@ -239,6 +240,9 @@ func Run(ctx context.Context, checkerPath, inputPath, refOut, targetOut string) 
 	case 0:
 		return true, reason, nil
 	case 1:
+		if strings.Contains(stderrText, "Traceback (most recent call last)") {
+			return false, reason, fmt.Errorf("checker crashed: %s", reason)
+		}
 		return false, reason, nil
 	default:
 		if reason == "" {

@@ -100,7 +100,7 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 			if err := expectVerdict(ctx, specPath, inPath, name+" / validate", "every generated input passes the spec's own validate", true, string(raw)); err != nil {
 				return err
 			}
-			res, err := s.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: inPath, Limits: t.Limits, Repeats: 1})
+			res, err := s.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: inPath, Limits: t.Limits})
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

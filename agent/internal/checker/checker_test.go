@@ -245,10 +245,8 @@ func TestRunExitCodes(t *testing.T) {
 		t.Fatalf("exit 2 must be an error, got ok=%v err=%v", ok, err)
 	}
 	ok, reason, err = Run(context.Background(), writeScript(t, dir, "crash.py", "raise ValueError('boom')\n"), in, "a", "b")
-	if err != nil || ok || !strings.Contains(reason, "ValueError") {
-		// Python exits 1 on an uncaught exception, which is a rejection with
-		// the exception as the reason.
-		t.Fatalf("crash: ok=%v reason=%q err=%v", ok, reason, err)
+	if err == nil || ok || !strings.Contains(reason, "ValueError") || !strings.Contains(err.Error(), "crashed") {
+		t.Fatalf("an uncaught exception is a checker failure, not a rejection: ok=%v reason=%q err=%v", ok, reason, err)
 	}
 	// The checker sees the files it was promised.
 	p := writeScript(t, dir, "files.py", "import sys\nprint(open(sys.argv[1]).read().strip(), open(sys.argv[2]).read(), open(sys.argv[3]).read())\n")

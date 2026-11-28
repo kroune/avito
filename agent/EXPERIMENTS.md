@@ -25,7 +25,7 @@ TL 2 s, task 3 0.5 s, others 4 s).
 | `-pair-budget` | 12m | wall clock per pair | 3-3 and task-3 pairs hit the deadline repeatedly at 8–10 min; misses are "right class, not enough attempts", so more wall clock is the first thing to try on them. |
 | `-seeds`, `-rounds`, `-max-strategies` | 40 / 2 / 4 | generator samples per round, feedback rounds, strategies per pair | Not ablated separately. |
 | `-label X` | — | writes to `data/exp/X/{breakers,work}` instead of `data/{breakers,work}` so arms do not share state | — |
-| `-only-pending` | true | skip pairs with a stored proof | — |
+| `-only-pending` | true | skip pairs only after a server `HACKED`; local candidates do not close work | — |
 | `-specs` / `-arbiter-specs` | **true** / **true** | synthesise a task spec per task (`internal/spec`: validator + generator on speclib); its validate replaces the plain validator in the gate, its generator feeds the fuzzer | unmeasured against `-validators` alone on a full run; synthesis cost in the table below. Cached specs re-validate in ~2 s, 0 tokens |
 | `-fuzz` | **true** | harness-side fuzzer per task over the spec's profiles (`internal/fuzz`), token-free, against every unproven wrong solution; proofs stored as `fuzz:<profile>` | smoke 2026-11-28 (tasks 1+8, `-label fuzz-smoke`, `-only-pending=false`): **8 of 10 pairs proven by the fuzzer** inside its 90 s head start (1-1, 1-3, 1-4, 1-5, 8-1..8-4; WA, 2×ML, TL, RE), 0 reference failures, 300 inputs/task in ~50 s. Run total 10/10, 283k in / 17.6k out for 10 pairs = 28k in/pair vs the 41k mean of the plain arm (and the workers re-attacked fuzz-proven pairs only because `-only-pending=false`). Full 50-pair ablation unmeasured. `data/exp/logs/fuzz-smoke.log` |
 | `-fuzz-max` | 300 | generated inputs per task | both smoke tasks hit the cap; unmeasured beyond it |
@@ -79,5 +79,5 @@ failed at 06:17 and passed at 14:22.
 
 - `-pair-budget` and `-pair-tokens` sweeps on the misses.
 - A second triage pass with the first pass's failures as context.
-- Cross-gating is now on by default (`-no-cross-gate` to ablate): every reference-accepted candidate is run against the task's other unproven wrong solutions. Not yet measured on a full run.
+- Cross-gating is now on by default (`-no-cross-gate` to ablate): every reference-accepted candidate is run against the task's other wrong solutions without a server HACKED. Not yet measured on a full run.
 - Collecting more than one proof per pair for the single-attempt final.

@@ -2,10 +2,12 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hackagent/internal/model"
 )
@@ -81,6 +83,20 @@ func TestPythonTimeout(t *testing.T) {
 	}
 }
 
+func TestParentCancellationIsNotSolutionFailure(t *testing.T) {
+	sol, input := setup(t, "s.py", "x=0\nwhile True:\n    x+=1\n")
+	r := newRunner(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	res, err := r.Run(ctx, Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 60000, TLMS: 60000}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("parent cancellation must be returned as a context error, got verdict=%s err=%v", res.Verdict, err)
+	}
+	if res.Verdict == model.VerdictRE || res.Verdict == model.VerdictTL || res.Verdict == model.VerdictML {
+		t.Fatalf("harness cancellation became a solution failure: %+v", res)
+	}
+}
+
 func TestCppCompilesAndRuns(t *testing.T) {
 	src := "#include <iostream>\nint main(){int a,b;std::cin>>a>>b;std::cout<<a*b;}\n"
 	sol, input := setup(t, "s.cpp", src)
@@ -106,18 +122,6 @@ func TestBrokenCppIsCE(t *testing.T) {
 	}
 	if res.Verdict != model.VerdictCE {
 		t.Fatalf("verdict %s want CE", res.Verdict)
-	}
-}
-
-func TestRepeatsKeepCheapest(t *testing.T) {
-	sol, input := setup(t, "s.py", "x=0\nfor i in range(20000):\n    x+=i\nprint(x)\n")
-	r := newRunner(t)
-	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}, Repeats: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Verdict != model.VerdictOK {
-		t.Fatalf("verdict %s", res.Verdict)
 	}
 }
 
