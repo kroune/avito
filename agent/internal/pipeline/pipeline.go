@@ -58,7 +58,13 @@ type Options struct {
 	MaxStrategies int // strategies tried per pair
 	PairBudget    time.Duration
 	GenTimeout    time.Duration
-	Logf          func(format string, args ...any)
+	// SkipProven stops a pair as soon as the store holds a proof for it, which
+	// happens when another worker's candidate cross-gated onto this pair.
+	SkipProven bool
+	// NoCrossGate switches off trying every reference-accepted candidate
+	// against the task's other wrong solutions (ablation).
+	NoCrossGate bool
+	Logf        func(format string, args ...any)
 }
 
 func (o *Options) logf(format string, args ...any) {
@@ -107,6 +113,11 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	ctx, cancel := context.WithTimeout(ctx, o.PairBudget)
 	defer cancel()
 
+	if c, ok := o.provenMeanwhile(t, target); ok {
+		res.Found, res.Strategy = true, c.Strategy
+		return res
+	}
+
 	// Both programs must build before a single model token is spent: a CE
 	// here is an environment problem (the judge accepted both), not a hack.
 	for _, sol := range []model.Solution{t.Correct, target} {
@@ -146,6 +157,11 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	for i, st := range plan {
 		if ctx.Err() != nil {
 			res.Err = ctx.Err()
+			return res
+		}
+		if c, ok := o.provenMeanwhile(t, target); ok {
+			o.logf("[%d-%s] proven meanwhile via %s, %d strategies left untried", t.ID, shortName(t.ID, target.Name), c.Strategy, len(plan)-i)
+			res.Found, res.Strategy = true, c.Strategy
 			return res
 		}
 		if o.PairTokens > 0 && res.InTokens >= o.PairTokens {
@@ -336,15 +352,24 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 		}
 		sum := sha256.Sum256(raw)
 		sha := hex.EncodeToString(sum[:12])
-		if o.Store.Seen(t.ID, target.Name, sha) {
+		if !o.Store.MarkSeen(t.ID, target.Name, sha) {
 			continue
 		}
-		o.Store.MarkSeen(t.ID, target.Name, sha)
 
 		ver, err := o.Gate.Check(ctx, t, target, in, st.Name, ws.Root)
 		if err != nil {
 			reports = append(reports, prompts.AttemptReport{Artifact: fmt.Sprintf("%s#%d", filepath.Base(in), i), Strategy: st.Name, Rejected: "gate error: " + err.Error()})
 			continue
+		}
+		// The input exists now and the reference has already run on it; every
+		// other wrong solution of the task gets the same bytes for free. The
+		// winning input is persisted first because the cross pass reuses the
+		// scratch path.
+		if ver.Accepted {
+			ver.Candidate = o.persistInput(t, target, ver.Candidate)
+		}
+		if !o.NoCrossGate && ver.Candidate.Evidence.RefVerdict == model.VerdictOK {
+			o.crossGate(ctx, t, target, st, in, ws.Root)
 		}
 		rep := prompts.AttemptReport{
 			Artifact:      fmt.Sprintf("%s#%d", filepath.Base(in), i),
@@ -361,17 +386,6 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 			cand := ver.Candidate
 			cand.Strategy = st.Name
 			cand.Accepted = true
-			// Keep a stable copy of the winning input: the scratch file may be
-			// overwritten by the next attempt.
-			persist := filepath.Join(o.Store.Dir, "inputs")
-			if err := os.MkdirAll(persist, 0o755); err == nil {
-				dst := filepath.Join(persist, fmt.Sprintf("%d-%s-%s.in", t.ID, shortName(t.ID, target.Name), cand.InputSHA))
-				if raw, err := os.ReadFile(cand.InputPath); err == nil {
-					if err := os.WriteFile(dst, raw, 0o644); err == nil {
-						cand.InputPath = dst
-					}
-				}
-			}
 			reports = append(reports, rep)
 			return reports, cand, true
 		}
@@ -397,6 +411,77 @@ func (o *Options) maxSanitized() int {
 		return o.MaxSanitizedPerRound
 	}
 	return 6
+}
+
+// persistInput keeps a stable copy of a winning input under the store: the
+// scratch file it came from is overwritten by the next attempt.
+func (o *Options) persistInput(t model.Task, target model.Solution, cand model.Candidate) model.Candidate {
+	persist := filepath.Join(o.Store.Dir, "inputs")
+	if err := os.MkdirAll(persist, 0o755); err != nil {
+		return cand
+	}
+	dst := filepath.Join(persist, fmt.Sprintf("%d-%s-%s.in", t.ID, shortName(t.ID, target.Name), cand.InputSHA))
+	raw, err := os.ReadFile(cand.InputPath)
+	if err != nil {
+		return cand
+	}
+	if err := os.WriteFile(dst, raw, 0o644); err == nil {
+		cand.InputPath = dst
+	}
+	return cand
+}
+
+// provenMeanwhile reports a proof the store already holds for the pair, which
+// is how a worker learns that a cross-gated candidate of another pair has done
+// its job.
+func (o *Options) provenMeanwhile(t model.Task, target model.Solution) (model.Candidate, bool) {
+	if !o.SkipProven {
+		return model.Candidate{}, false
+	}
+	return o.Store.Best(t.ID, target.Name)
+}
+
+// crossGate runs one reference-accepted input against every other wrong
+// solution of the task that has no proof yet and stores whatever it breaks.
+// One input hacked three of the five task-3 solutions on the judge; the model
+// never has to be asked for an input it has already produced.
+func (o *Options) crossGate(ctx context.Context, t model.Task, origin model.Solution, st prompts.Strategy, inputPath, workDir string) {
+	raw, err := os.ReadFile(inputPath)
+	if err != nil {
+		return
+	}
+	sum := sha256.Sum256(raw)
+	sha := hex.EncodeToString(sum[:12])
+	for _, other := range t.Wrong {
+		if other.Name == origin.Name || ctx.Err() != nil {
+			continue
+		}
+		if _, proven := o.Store.Best(t.ID, other.Name); proven {
+			continue
+		}
+		if !o.Store.MarkSeen(t.ID, other.Name, sha) {
+			continue
+		}
+		if err := o.Gate.Runner.Prepare(ctx, other); err != nil {
+			continue
+		}
+		ver, err := o.Gate.Check(ctx, t, other, inputPath, "cross:"+st.Name, workDir)
+		if err != nil || !ver.Accepted {
+			continue
+		}
+		cand := o.persistInput(t, other, ver.Candidate)
+		cand.Strategy = "cross:" + st.Name
+		cand.Accepted = true
+		cand.Hypothesis = "input produced while attacking " + origin.Name
+		cand.CreatedAt = time.Now()
+		if err := o.Store.Append(cand); err != nil {
+			o.logf("[%d-%s] cross-gate store: %v", t.ID, shortName(t.ID, other.Name), err)
+			continue
+		}
+		o.logf("[%d-%s] PROVEN by cross-gate from %s via %s: verdict=%s margin=%.2f size=%dB",
+			t.ID, shortName(t.ID, other.Name), origin.Name, st.Name,
+			cand.Evidence.TargetVerdict, cand.Evidence.Margin, cand.InputBytes)
+	}
 }
 
 // sanitizeSamples runs the target under ASan/UBSan on every published sample

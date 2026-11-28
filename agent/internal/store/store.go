@@ -14,13 +14,18 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"hackagent/internal/model"
 )
 
-// Store writes JSONL records under one directory.
+// Store writes JSONL records under one directory. It is safe for concurrent
+// use: workers attack pairs in parallel and cross-gating lets any worker append
+// a proof for any pair of the same task.
 type Store struct {
-	Dir  string
+	Dir string
+
+	mu   sync.RWMutex // guards seen and the record files
 	seen map[string]bool
 }
 
@@ -42,14 +47,29 @@ func Open(dir string) (*Store, error) {
 
 // Seen reports whether this exact input was already evaluated for the pair.
 func (s *Store) Seen(taskID int, target, sha string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.seen[key(taskID, target, sha)]
 }
 
-// MarkSeen records an input hash without adding a candidate record.
-func (s *Store) MarkSeen(taskID int, target, sha string) { s.seen[key(taskID, target, sha)] = true }
+// MarkSeen records an input hash without adding a candidate record. It
+// reports whether the hash was new, so a caller can claim an input for a pair
+// atomically.
+func (s *Store) MarkSeen(taskID int, target, sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := key(taskID, target, sha)
+	if s.seen[k] {
+		return false
+	}
+	s.seen[k] = true
+	return true
+}
 
 // Append writes one candidate.
 func (s *Store) Append(c model.Candidate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	path := filepath.Join(s.Dir, fmt.Sprintf("%d.jsonl", c.TaskID))
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -69,6 +89,12 @@ func (s *Store) Append(c model.Candidate) error {
 
 // LoadAll returns every record of one task.
 func (s *Store) LoadAll(taskID int) ([]model.Candidate, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.loadAllLocked(taskID)
+}
+
+func (s *Store) loadAllLocked(taskID int) ([]model.Candidate, error) {
 	path := filepath.Join(s.Dir, fmt.Sprintf("%d.jsonl", taskID))
 	f, err := os.Open(path)
 	if err != nil {
@@ -196,7 +222,9 @@ func trimPrefix(s, prefix string) string {
 // receives every record in file order and may change or drop them. The file is
 // written atomically, so a crash leaves either the old or the new content.
 func (s *Store) Rewrite(taskID int, fn func(c model.Candidate) (model.Candidate, bool)) error {
-	all, err := s.LoadAll(taskID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	all, err := s.loadAllLocked(taskID)
 	if err != nil {
 		return err
 	}

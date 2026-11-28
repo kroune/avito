@@ -96,7 +96,7 @@ func usage() {
   classify  detect problems with several correct answers
   run       attack broken solutions
   checker   synthesise and validate the output checker of one problem
-  gate      check one input file against one solution
+  gate      check one input file against the wrong solutions of a task
   report    summarise the store
   export    write submission files
   env       print configuration
@@ -197,8 +197,10 @@ func cmdRun(ctx context.Context, args []string) error {
 	hints := fs.Bool("hints", false, "show compiler diagnostics of the target to the model")
 	lint := fs.Bool("lint", false, "fixed-buffer table in prompts and ASan/UBSan evidence in feedback")
 	useValidators := fs.Bool("validators", true, "synthesise an input validator per task and reject inputs it refuses")
-	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer to checker and validator synthesis")
-	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest")
+	useArbiter := fs.Bool("arbiter", true, "add an LLM reviewer to checker synthesis (the mechanical floor caught 0/10 planted bugs, the arbiter 6/10)")
+	arbiterValidators := fs.Bool("arbiter-validators", false, "add an LLM reviewer to validator synthesis (measured: no bugs found, tokens x3)")
+	noCross := fs.Bool("no-cross-gate", false, "do not try reference-accepted candidates against the task's other wrong solutions (ablation)")
+	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest, including ones proven by cross-gating during the run")
 	fs.Parse(args)
 
 	tasks, err := fetch.LoadManifest(*dir)
@@ -245,6 +247,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		PairTokens:    *pairTokens,
 		Hints:         *hints,
 		Lint:          *lint,
+		SkipProven:    *onlyPending,
+		NoCrossGate:   *noCross,
 		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
 	}
 
@@ -306,7 +310,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	// input outside the statement is not a countertest however lethal it is.
 	if *useValidators {
 		vs := &validator.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "validators"), Logf: log.Printf}
-		if *useArbiter {
+		if *arbiterValidators {
 			vs.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
 		}
 		done := map[int]bool{}
@@ -379,7 +383,7 @@ func cmdChecker(ctx context.Context, args []string) error {
 	taskID := fs.Int("task", 0, "problem id")
 	fresh := fs.Bool("fresh", false, "discard a cached checker and synthesise again")
 	force := fs.Bool("force", false, "synthesise even when the task is classified as unique")
-	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer after the mechanical floor")
+	useArbiter := fs.Bool("arbiter", true, "add an LLM reviewer after the mechanical floor")
 	out := fs.String("out", "", "checker directory, default <dir>/checkers")
 	review := fs.String("review", "", "do not synthesise: run the floor and the arbiter on this checker file and report")
 	fs.Parse(args)
@@ -467,10 +471,10 @@ func cmdGate(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("gate", flag.ExitOnError)
 	dir := fs.String("dir", "data", "data directory")
 	taskID := fs.Int("task", 1, "problem id")
-	solution := fs.String("solution", "1-1", "solution name, e.g. 1-1")
+	solution := fs.String("solution", "", "solution name, e.g. 1-1; empty means every wrong solution of the task")
 	input := fs.String("input", "", "input file to check")
 	strategy := fs.String("strategy", "manual", "strategy label stored with the record")
-	keep := fs.Bool("keep", false, "append the result to the store (accepted or not)")
+	keep := fs.Bool("keep", false, "append the results to the store (accepted or not)")
 	fs.Parse(args)
 	if *input == "" {
 		return fmt.Errorf("--input is required")
@@ -495,13 +499,13 @@ func cmdGate(ctx context.Context, args []string) error {
 	if task == nil {
 		return fmt.Errorf("task %d not found", *taskID)
 	}
-	var target *model.Solution
-	for i := range task.Wrong {
-		if task.Wrong[i].Name == *solution {
-			target = &task.Wrong[i]
+	var targets []model.Solution
+	for _, w := range task.Wrong {
+		if *solution == "" || w.Name == *solution {
+			targets = append(targets, w)
 		}
 	}
-	if target == nil {
+	if len(targets) == 0 {
 		return fmt.Errorf("solution %s not found", *solution)
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
@@ -510,35 +514,42 @@ func cmdGate(ctx context.Context, args []string) error {
 	vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
 	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB,
 		CheckerFor: synth.Cached, ValidatorFor: vs.Cached, Validate: validator.Run}
-	res, err := gate.Check(ctx, *task, *target, *input, *strategy, filepath.Join(*dir, "tmp"))
-	if err != nil {
-		return err
+	var st *store.Store
+	if *keep {
+		if st, err = store.Open(filepath.Join(*dir, "breakers")); err != nil {
+			return err
+		}
 	}
-	log.Printf("accepted=%v reason=%q evidence=%+v notes=%s", res.Accepted, res.Reason, res.Candidate.Evidence, res.Candidate.Notes)
-	if !*keep {
-		return nil
+	for _, target := range targets {
+		res, err := gate.Check(ctx, *task, target, *input, *strategy, filepath.Join(*dir, "tmp"))
+		if err != nil {
+			return err
+		}
+		log.Printf("[%s] accepted=%v reason=%q evidence=%+v notes=%s", target.Name, res.Accepted, res.Reason, res.Candidate.Evidence, res.Candidate.Notes)
+		if st == nil {
+			continue
+		}
+		c := res.Candidate
+		c.Accepted = res.Accepted
+		c.Reject = res.Reason
+		c.CreatedAt = time.Now()
+		c.Hypothesis = "hand-made input gated with the same rules as the pipeline"
+		keepDir := filepath.Join(st.Dir, "inputs")
+		os.MkdirAll(keepDir, 0o755)
+		dst := filepath.Join(keepDir, c.Target+"-"+c.InputSHA+".in")
+		raw, err := os.ReadFile(c.InputPath)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, raw, 0o644); err != nil {
+			return err
+		}
+		c.InputPath = dst
+		if err := st.Append(c); err != nil {
+			return err
+		}
 	}
-	st, err := store.Open(filepath.Join(*dir, "breakers"))
-	if err != nil {
-		return err
-	}
-	c := res.Candidate
-	c.Accepted = res.Accepted
-	c.Reject = res.Reason
-	c.CreatedAt = time.Now()
-	c.Hypothesis = "hand-made input gated with the same rules as the pipeline"
-	keepDir := filepath.Join(st.Dir, "inputs")
-	os.MkdirAll(keepDir, 0o755)
-	dst := filepath.Join(keepDir, c.Target+"-"+c.InputSHA+".in")
-	raw, err := os.ReadFile(c.InputPath)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(dst, raw, 0o644); err != nil {
-		return err
-	}
-	c.InputPath = dst
-	return st.Append(c)
+	return nil
 }
 
 func cmdReport(args []string) error {

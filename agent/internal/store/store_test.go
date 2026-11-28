@@ -93,3 +93,46 @@ func TestExportNamesFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestMarkSeenClaimsOnce(t *testing.T) {
+	s := mk(t, t.TempDir())
+	if !s.MarkSeen(3, "3-1", "deadbeef") {
+		t.Fatal("first MarkSeen must claim the input")
+	}
+	if s.MarkSeen(3, "3-1", "deadbeef") {
+		t.Fatal("second MarkSeen must report the input as already claimed")
+	}
+	if !s.MarkSeen(3, "3-2", "deadbeef") {
+		t.Fatal("the same input is new for another pair")
+	}
+}
+
+func TestConcurrentAppendAndBest(t *testing.T) {
+	s := mk(t, t.TempDir())
+	done := make(chan struct{})
+	for w := 0; w < 8; w++ {
+		go func(w int) {
+			defer func() { done <- struct{}{} }()
+			for i := 0; i < 50; i++ {
+				c := model.Candidate{TaskID: 4, Target: "4-1", InputPath: "/p", InputSHA: "s", Score: float64(i), Accepted: true, CreatedAt: time.Now()}
+				if err := s.Append(c); err != nil {
+					t.Error(err)
+					return
+				}
+				s.MarkSeen(4, "4-2", "x")
+				s.Seen(4, "4-2", "x")
+				s.Best(4, "4-1")
+			}
+		}(w)
+	}
+	for w := 0; w < 8; w++ {
+		<-done
+	}
+	all, err := s.LoadAll(4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 400 {
+		t.Fatalf("records %d, want 400 (torn or lost appends)", len(all))
+	}
+}

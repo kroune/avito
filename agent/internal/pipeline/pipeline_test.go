@@ -288,3 +288,58 @@ func TestPairTokenCapStopsFurtherStrategies(t *testing.T) {
 		t.Fatalf("usage not accounted: %d", res.InTokens)
 	}
 }
+
+func TestCrossGateProvesSiblingsWithoutModelCalls(t *testing.T) {
+	dir := t.TempDir()
+	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1, 2)\\n\"}}\n```"
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"gen.py\"}}\n```"
+	srv, calls := scriptedLLM(t, []string{write, finish})
+
+	task := testTask()
+	task.Wrong = append(task.Wrong,
+		model.Solution{Name: "1-2", Lang: "py", Source: "print(2)"},
+		model.Solution{Name: "1-3", Lang: "py", Source: "print(1)"},
+		model.Solution{Name: "1-4", Lang: "py", Source: "print(1)"},
+	)
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictOK, Stdout: "1"}, // the attacked pair survives
+		"1-2":       {Verdict: model.VerdictRE},              // a sibling crashes on the same bytes
+		"1-3":       {Verdict: model.VerdictOK, Stdout: "1"}, // a sibling survives
+		"1-4":       {Verdict: model.VerdictWA, Stdout: "9"}, // already proven, must be skipped
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+	opts.SkipProven = true
+	if err := opts.Store.Append(model.Candidate{TaskID: 1, Target: "1-4", Strategy: "earlier", Accepted: true, Score: 80, InputSHA: "old", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if res.Found {
+		t.Fatal("1-1 answers correctly and must not be reported as proven")
+	}
+	if got := atomic.LoadInt64(calls); got != 2 {
+		t.Fatalf("cross-gating must not call the model: %d calls", got)
+	}
+	best, ok := opts.Store.Best(1, "1-2")
+	if !ok || best.Evidence.TargetVerdict != model.VerdictRE || best.Strategy != "cross:gen_families" {
+		t.Fatalf("sibling 1-2 not proven by cross-gate: %+v ok=%v", best, ok)
+	}
+	if raw, err := os.ReadFile(best.InputPath); err != nil || string(raw) != "1 2\n" {
+		t.Fatalf("cross proof input not persisted: %q %v", raw, err)
+	}
+	if _, ok := opts.Store.Best(1, "1-3"); ok {
+		t.Fatal("a sibling that survives must not get a record")
+	}
+	if b, _ := opts.Store.Best(1, "1-4"); b.Strategy != "earlier" {
+		t.Fatalf("an already proven sibling was re-gated: %+v", b)
+	}
+	// A later RunPair on the cross-proven pair must stop before spending tokens.
+	res = RunPair(context.Background(), opts, task, task.Wrong[1])
+	if !res.Found || res.Strategy != "cross:gen_families" {
+		t.Fatalf("pair proven meanwhile was attacked again: %+v", res)
+	}
+	if got := atomic.LoadInt64(calls); got != 2 {
+		t.Fatalf("model called for a pair that was already proven: %d calls", got)
+	}
+}

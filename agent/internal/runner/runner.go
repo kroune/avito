@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -57,6 +58,12 @@ type Local struct {
 	// is measured; without it a measured timeout is a property of the load, not of
 	// the solution.
 	TimingSem chan struct{}
+	// CacheDir, when set, persists every conclusive run result keyed by the
+	// solution, the interpreter or compiler, the input bytes and the limits.
+	// The same input is run against every wrong solution of a task and the
+	// reference is shared by all of them, so without the cache the reference
+	// alone would run five times per candidate.
+	CacheDir string
 }
 
 func NewLocal(binDir, workDir string) *Local {
@@ -69,7 +76,8 @@ func NewLocal(binDir, workDir string) *Local {
 	if abs, err := filepath.Abs(workDir); err == nil {
 		workDir = abs
 	}
-	return &Local{BinDir: binDir, WorkDir: workDir, CPUPaddingMS: 3000, MaxOutputB: 1 << 20, Python: PythonPath()}
+	return &Local{BinDir: binDir, WorkDir: workDir, CPUPaddingMS: 3000, MaxOutputB: 1 << 20, Python: PythonPath(),
+		CacheDir: filepath.Join(binDir, "runcache")}
 }
 
 func (l *Local) python() string {
@@ -317,6 +325,8 @@ func CompileFlags(out, src string) []string {
 
 // Run executes the solution `Repeats` times and keeps the cheapest run, which
 // is the most stable estimator of the true CPU cost under a noisy machine.
+// Conclusive results are served from CacheDir when the same solution already
+// ran on the same bytes under the same limits.
 func (l *Local) Run(ctx context.Context, spec Spec) (model.RunResult, error) {
 	if err := l.Prepare(ctx, spec.Sol); err != nil {
 		return model.RunResult{Verdict: model.VerdictCE, Stderr: err.Error()}, nil
@@ -324,6 +334,10 @@ func (l *Local) Run(ctx context.Context, spec Spec) (model.RunResult, error) {
 	repeats := spec.Repeats
 	if repeats < 1 {
 		repeats = 1
+	}
+	cacheKey := l.cacheKey(spec, repeats)
+	if res, ok := l.cacheGet(cacheKey); ok {
+		return res, nil
 	}
 	if repeats > 1 && l.TimingSem != nil {
 		select {
@@ -348,6 +362,7 @@ func (l *Local) Run(ctx context.Context, spec Spec) (model.RunResult, error) {
 		if res.Verdict == model.VerdictTL {
 			res.CPUList = list
 			res.Runs = len(list)
+			l.cachePut(cacheKey, spec, res)
 			return res, nil
 		}
 		if res.CPUms < best.CPUms {
@@ -359,7 +374,86 @@ func (l *Local) Run(ctx context.Context, spec Spec) (model.RunResult, error) {
 	}
 	best.CPUList = list
 	best.Runs = len(list)
+	if ctx.Err() == nil {
+		l.cachePut(cacheKey, spec, best)
+	}
 	return best, nil
+}
+
+// cacheKey identifies one execution: what ran, with which toolchain, on which
+// bytes, under which limits, how many times. Empty when the cache is off or
+// the input cannot be read, which simply skips the cache.
+func (l *Local) cacheKey(spec Spec, repeats int) string {
+	if l.CacheDir == "" {
+		return ""
+	}
+	input, err := os.ReadFile(spec.Input)
+	if err != nil {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "lang=%s\n", spec.Sol.Lang)
+	switch spec.Sol.Lang {
+	case "py":
+		fmt.Fprintf(h, "python=%s\n", l.python())
+	case "cpp":
+		fmt.Fprintf(h, "g++=%s\n", strings.Join(CompileFlags("out", "src"), " "))
+	}
+	fmt.Fprintf(h, "limits=%d/%d/%d repeats=%d maxout=%d\n", spec.Limits.TimeMS, spec.Limits.TLMS, spec.Limits.MemoryMB, repeats, l.MaxOutputB)
+	sum := sha256.Sum256([]byte(spec.Sol.Source))
+	fmt.Fprintf(h, "source=%x\n", sum)
+	sum = sha256.Sum256(input)
+	fmt.Fprintf(h, "input=%x\n", sum)
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+func (l *Local) cacheGet(key string) (model.RunResult, bool) {
+	if key == "" {
+		return model.RunResult{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(l.CacheDir, key+".json"))
+	if err != nil {
+		return model.RunResult{}, false
+	}
+	var res model.RunResult
+	if err := json.Unmarshal(raw, &res); err != nil || res.Verdict == "" {
+		return model.RunResult{}, false
+	}
+	return res, true
+}
+
+// cachePut stores a conclusive result. Harness failures are never cached, and
+// neither is a timeout whose CPU time stayed under the threshold: that is a
+// process that was starved by the machine, not a property of the solution.
+func (l *Local) cachePut(key string, spec Spec, res model.RunResult) {
+	if key == "" {
+		return
+	}
+	switch res.Verdict {
+	case model.VerdictCE, model.VerdictError, "":
+		return
+	case model.VerdictTL:
+		tlms := spec.Limits.TLMS
+		if tlms <= 0 {
+			tlms = spec.Limits.TimeMS
+		}
+		if res.CPUms < int64(tlms) {
+			return
+		}
+	}
+	if err := os.MkdirAll(l.CacheDir, 0o755); err != nil {
+		return
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return
+	}
+	path := filepath.Join(l.CacheDir, key+".json")
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error) {

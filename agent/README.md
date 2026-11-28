@@ -1,127 +1,110 @@
 # hackagent
 
-Finds countertests for broken solutions of the contest's programming problems.
-For one pair (a problem statement plus one wrong solution) it must produce one
-input on which that solution returns a wrong answer, crashes, or exceeds the
-judge's time limit.
+Finds countertests for the wrong solutions of the contest's problems. For one
+pair (statement + one wrong solution) it produces one input on which that
+solution gives a wrong answer, crashes, runs out of memory, or exceeds the
+judge's kill threshold. Go, standard library only: one binary, no module proxy.
 
-Written in Go with the standard library only, so the build never depends on a
-module proxy and a single binary can be copied onto the judging machine.
+## What the platform gives and hides
 
-## Why Go
+- statement, samples, per-problem limits (intended time, kill threshold, 256 MiB);
+- the author's correct solution (Python or C++) and five wrong ones per problem;
+- the judge answers per file with one of three verdicts: successful hack (WA or
+  TL), unsuccessful hack, invalid test. No diagnostics, no validator, no way to
+  query it. On the final stage exactly one test per pair is submitted.
+- Hosted model: `Qwen/Qwen3-Coder-Next` behind an OpenAI-compatible proxy;
+  quota per hour and per stage is shown in the cabinet and changes between stages.
 
-The load-bearing metric of the whole system is CPU time of a child process, and
-the acceptance rule for a timeout attack is "comfortably above the judge's 4 s
-kill threshold". Go exposes exact per-process user and system time through
-`ProcessState`, while a parallel Python harness would have to reconstruct it from
-`getrusage` deltas, which is wrong as soon as two workers run at once.
+Everything below follows from treating the judge as an oracle that can only be
+observed, so the burden of proof sits on local evidence.
 
-## What the platform gives and what it hides
+## How a pair is processed
 
-Confirmed from the participants' cabinet:
+1. Both solutions are built; a compile error here is an environment problem.
+2. One triage request diagnoses the bug class and orders the strategies.
+3. For each planned strategy an agent session (text tool protocol over a
+   scratch workspace seeded with both solutions, launchers, samples and the
+   statement) produces an artifact: a Python generator or a literal input.
+4. The harness samples a generator with consecutive seeds and pushes every
+   input through the gate. A feedback round reports the results to the same
+   session, up to `-rounds` times.
+5. Every input the reference accepts is also run against the task's other
+   wrong solutions that have no proof yet (cross-gating); a pair proven this way
+   is skipped by its own worker.
+6. The first accepted candidate per pair is stored with its evidence.
 
-- the statement, the published samples, and per-problem limits (2 s CPU intended,
-  4 s CPU kill threshold, 256 MiB);
-- the author's correct solution, in Python and C++ depending on the problem;
-- five wrong solutions per problem, each with a different bug;
-- a verdict per submitted file, but only three kinds of it: successful hack with
-  WA or TL, unsuccessful hack, and invalid test. There is no diagnostic beyond
-  that, no visibility into the judge's validator, and no way to ask it anything.
+The model is called a bounded, not a constant, number of times per pair: turns
+per step, rounds per strategy, strategies per pair, `-pair-tokens` and
+`-pair-budget` all cap it. A miss costs five to ten times a hit.
 
-So the design treats the judge as an oracle that can only be observed, never
-queried, and puts the burden of proof on local evidence.
+## The gate (`internal/verify`)
+
+Accepts an input only when: the synthesised validator accepts it; the reference
+runs OK; and the target fails with a verdict the judge counts. A timeout needs
+CPU time of at least `MinMargin` (1.4) × the kill threshold, measured on a
+serialised timing lane with repeats, because CPU time moves by tens of percent
+under load. A memory verdict comes from the child's peak RSS. For problems
+with several correct answers an output difference is not proof until a
+synthesised checker rejects the target's output.
+
+Every input is rewritten into canonical bytes (single spaces, no padding, no
+empty lines, one trailing newline) before anything runs: the judge's validator
+is line-structured and rejects shapes a token reader accepts.
+
+## Synthesised helpers (`internal/synth`, `checker`, `validator`)
+
+One input validator per task and one output checker per multi-answer task,
+written by the model and accepted only after a mechanical floor of acceptance
+cases. Checker synthesis also runs an LLM arbiter (planted-bug study: floor
+0/10, arbiter 6/10); validators do not (no bugs found, tokens ×3).
+
+## Caches
+
+`data/build` holds compiled binaries by source hash and `data/build/runcache`
+every conclusive run result keyed by solution, toolchain, input bytes, limits
+and repeat count. Harness failures and starved timeouts are never cached. The
+same input is run against up to six programs, so the reference runs once.
 
 ## Layout
 
 ```
-cmd/hackagent        CLI: fetch, classify, run, gate, report, export, env
+cmd/hackagent        CLI: fetch, classify, run, checker, validator, gate, recheck, report, export, env
 internal/model       shared records; Candidate carries the proof it earned
-internal/fetch       downloads statements, samples and sources from the cabinet
-internal/runner      compile and run solutions, classify WA/TL/RE/ML/CE, CPU time
-internal/verify      the gate: reference accepts, target fails, margin is enough
-internal/store       append-only proof archive plus submission export
+internal/fetch       scrapes the cabinet
+internal/runner      compile, run, classify WA/TL/RE/ML/CE, CPU time, result cache
+internal/verify      the gate
+internal/store       append-only proof records, concurrent-safe, export
 internal/agent       text-protocol tool loop with a scratch workspace
-internal/llm         OpenAI-compatible client with a token budget governor
+internal/llm         OpenAI-compatible client with the token budget governor
 internal/prompts     strategy catalog and prompt builders
-internal/pipeline    per-pair orchestration; wires everything together
+internal/synth       generate-and-validate loop shared by checker and validator
+internal/pipeline    per-pair orchestration, cross-gating
+eval/baseline.go     the one-request baseline, same gate
 ```
-
-## Design decisions worth knowing
-
-**The model is called a constant number of times per pair.** One LLM answer
-becomes an artifact, and an artifact becomes many candidates: a generator is
-sampled with dozens of seeds, a literal case is used once. With the published
-quota of 1.91M input and 1.36M output tokens per stage across fifty pairs, there
-are roughly 38k tokens per pair in total, so a loop that calls the model per
-candidate cannot fit.
-
-**Proofs, not confidence.** Every record in `internal/store` carries the reference
-verdict, the target verdict, the measured CPU time, the ratio to the kill
-threshold, and whether the input had to be rewritten into canonical form. On the
-final stage there is one attempt per pair, so the choice at the end is made from
-these records alone, after the agent session that produced them is long gone.
-
-**Validity is produced, not checked.** The judge's validator is hidden and is
-demonstrably stricter than a token reader: two submissions with identical numbers
-but different whitespace got different verdicts. No local check can predict that,
-so `verify.Canonicalize` rewrites every candidate into the boring shape (single
-spaces, no padding, no empty lines, exactly one trailing newline) and the prompts
-forbid the model from inventing layouts.
-
-**A timeout needs margin.** The gate accepts a TL candidate only when the measured
-CPU time is at least `MinMargin` (default 1.4) times the kill threshold, because
-CPU time moves by tens of percent under load, frequency scaling and SMT sharing,
-and a borderline candidate is a coin flip. Timing runs repeat and keep the
-cheapest result.
-
-**Answer mode decides what a difference means.** When several answers are correct
-(the statement allows 0 for "unknown", any valid ordering, any optimal answer), a
-difference against the reference is not yet a hack, so the gate refuses it until
-a checker exists. Problems with unique answers are compared token by token.
-
-**The text tool protocol instead of native function calling.** The contest proxy
-may not expose `tool_calls` for the hosted model, and the same loop must work
-against the development model, so the model replies with a fenced JSON block and
-the loop executes it.
-
-## Experiments
-
-Every opt-in flag, its measured effect and where the raw data lives: `EXPERIMENTS.md`.
 
 ## Usage
 
 ```bash
-cd agent
-go build ./...
-
-# session cookie of the participants' cabinet
+cd agent && go build ./...
 echo -n '<hc_session>' > .hack_cookie
-
-go run ./cmd/hackagent fetch          # download the ten problems into data/
-go run ./cmd/hackagent classify       # unique vs multi answer per problem
+go run ./cmd/hackagent fetch
+go run ./cmd/hackagent classify
 go run ./cmd/hackagent run -tasks 1 -solutions 1,2 -workers 2
 go run ./cmd/hackagent report
-go run ./cmd/hackagent gate -task 1 -solution 1-1 -input some.in
+go run ./cmd/hackagent gate -task 3 -input some.in        # against all five wrong solutions
+go run ./cmd/hackagent recheck                             # re-gate every proof under the current environment
 go run ./cmd/hackagent export -out submit
 ```
 
-Configuration is read from the environment, with `.env.local` as a fallback:
-`HACK_LLM_PROFILE` (`nessy` for the local DeepSeek endpoint, `contest` for the
-hosted Qwen), `HACK_TEAM_KEY`, `NESTOR_TOKEN`, `HACK_COOKIE`, and the budget caps
-`HACK_BUDGET_IN_HOUR` / `HACK_BUDGET_OUT_HOUR` / `HACK_BUDGET_IN_TOTAL` /
-`HACK_BUDGET_OUT_TOTAL`, whose defaults are the published contest quotas.
+Configuration is read from the environment with `.env.local` as fallback:
+`HACK_LLM_PROFILE` (`contest` for the hosted Qwen, `nessy` for the local dev
+model), `HACK_TEAM_KEY`, `HACK_COOKIE`, `HACK_PYTHON` (a stock CPython 3.11+;
+Apple's 3.9 hides real crashes), `HACK_BUDGET_*` caps. Nothing here submits
+anything; `export` writes files.
 
-Nothing in this repository submits anything by itself: `export` writes files, and
-uploading them is a separate, deliberate act.
+Flags, their measured effect and where the raw data lives: `EXPERIMENTS.md`.
 
 ## Tests
 
-```bash
-go test ./...
-```
-
-`internal/verify` covers the acceptance rules including the margin and the answer
-modes; `internal/runner` runs real Python and C++ children including a timeout and
-a compile failure; `internal/agent` covers protocol parsing and workspace escapes;
-`internal/pipeline` drives a whole pair with a scripted model and a scripted
-runner, and asserts that a pair costs exactly two model calls.
+`go test ./...`. `runner` and `verify` run real Python and C++ children,
+`pipeline` drives a pair with a scripted model and runner.

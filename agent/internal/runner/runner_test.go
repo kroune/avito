@@ -178,3 +178,68 @@ func TestSanitizeReportsOverflowAndBounds(t *testing.T) {
 		t.Fatalf("clean program must give an empty report, got %q %v", rep, err)
 	}
 }
+
+func TestRunResultIsCachedByInputAndSource(t *testing.T) {
+	// The script leaves a mark per execution, so the file length counts how
+	// many times the interpreter really ran.
+	sol, input := setup(t, "s.py", "open('mark','a').write('x')\nprint(input())\n")
+	r := newRunner(t)
+	spec := Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}}
+	for i := 0; i < 3; i++ {
+		res, err := r.Run(context.Background(), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Verdict != model.VerdictOK || strings.TrimSpace(res.Stdout) != "2 3" {
+			t.Fatalf("run %d: verdict %s stdout %q", i, res.Verdict, res.Stdout)
+		}
+	}
+	marks, _ := os.ReadFile(filepath.Join(r.WorkDir, "mark"))
+	if len(marks) != 1 {
+		t.Fatalf("interpreter ran %d times, want 1 (cache miss on identical input)", len(marks))
+	}
+	// A different input is a different key.
+	if err := os.WriteFile(input, []byte("5 6\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Run(context.Background(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(res.Stdout) != "5 6" {
+		t.Fatalf("cache served a stale result: %q", res.Stdout)
+	}
+	marks, _ = os.ReadFile(filepath.Join(r.WorkDir, "mark"))
+	if len(marks) != 2 {
+		t.Fatalf("interpreter ran %d times, want 2", len(marks))
+	}
+	// A different source with the same input is a different key too.
+	sol2 := sol
+	sol2.Source += "\n# v2\n"
+	if err := os.WriteFile(sol2.Path, []byte(sol2.Source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(context.Background(), Spec{Sol: sol2, Input: input, Limits: spec.Limits}); err != nil {
+		t.Fatal(err)
+	}
+	marks, _ = os.ReadFile(filepath.Join(r.WorkDir, "mark"))
+	if len(marks) != 3 {
+		t.Fatalf("interpreter ran %d times, want 3", len(marks))
+	}
+}
+
+func TestCacheSkipsHarnessFailures(t *testing.T) {
+	sol, input := setup(t, "s.cpp", "int main( { }")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictCE {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+	entries, _ := os.ReadDir(r.CacheDir)
+	if len(entries) != 0 {
+		t.Fatalf("a compile error was cached: %v", entries)
+	}
+}
