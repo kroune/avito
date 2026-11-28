@@ -293,16 +293,16 @@ func TestRunHelpers(t *testing.T) {
 		t.Fatalf("validate: ok=%v reason=%q err=%v", ok, reason, err)
 	}
 	for body, want := range map[string]string{
-		"1 2 3 4\n":          "found end of line",
-		"1 2 3 4 5 6\n":      "extra token",
-		"+1 2 3 4 5\n":       "plus sign",
-		"\n1 2 3 4 5\n":      "blank line",
-		"1 2 3 4 5\n\n6\n":   "blank line",
-		"1\r2 3 4 5\n":       "lone CR",
+		"1 2 3 4\n":               "found end of line",
+		"1 2 3 4 5 6\n":           "extra token",
+		"+1 2 3 4 5\n":            "plus sign",
+		"\n1 2 3 4 5\n":           "blank line",
+		"1 2 3 4 5\n\n6\n":        "blank line",
+		"1\r2 3 4 5\n":            "lone CR",
 		"\xef\xbb\xbf1 2 3 4 5\n": "BOM",
-		"1 2 3 4 1000001\n":  "above",
-		"0001 2 3 4 5\r\n":   "", // leading zeros and CRLF are accepted
-		"1 2   3\t4 5 \n \n": "",
+		"1 2 3 4 1000001\n":       "above",
+		"0001 2 3 4 5\r\n":        "", // leading zeros and CRLF are accepted
+		"1 2   3\t4 5 \n \n":      "",
 	} {
 		in := writeScript(t, dir, "in.txt", body)
 		ok, reason, err := Validate(ctx, p, in)
