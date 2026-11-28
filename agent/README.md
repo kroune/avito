@@ -33,6 +33,13 @@ observed, so the burden of proof sits on local evidence.
    is skipped by its own worker.
 6. The first accepted candidate per pair is stored with its evidence.
 
+Before any of this, a harness-side fuzzer per task draws inputs from the
+task spec (below) profile by profile and runs them through the same gate
+against every unproven wrong solution of the task, token-free. The pair
+workers of a task wait `-fuzz-head-start` for it, then run alongside it; the
+attack prompt shows the model what the fuzzer already covered so it does not
+write its own brute-force loops.
+
 The model is called a bounded, not a constant, number of times per pair: turns
 per step, rounds per strategy, strategies per pair, `-pair-tokens` and
 `-pair-budget` all cap it. A miss costs five to ten times a hit.
@@ -47,9 +54,14 @@ under load. A memory verdict comes from the child's peak RSS. For problems
 with several correct answers an output difference is not proof until a
 synthesised checker rejects the target's output.
 
-Every input is rewritten into canonical bytes (single spaces, no padding, no
-empty lines, one trailing newline) before anything runs: the judge's validator
-is line-structured and rejects shapes a token reader accepts.
+The gate never rewrites tokens: the proof is for the bytes that get
+submitted. It rejects, naming the rule, what the judge was measured to reject
+(BOM, NUL, non-ASCII, lone CR, blank line before the end, plus sign, a run of
+blanks beyond 4 KB) and normalises only what the judge ignores (CRLF, trailing
+whitespace-only lines, the final newline). A checker rejection of the target
+counts only after the same checker accepts the reference's own output on that
+input; otherwise the checker is distrusted for the run and the case is logged
+to `data/checkers/<id>.failures.jsonl`.
 
 ## Synthesised helpers (`internal/synth`, `checker`, `validator`)
 
@@ -57,6 +69,29 @@ One input validator per task and one output checker per multi-answer task,
 written by the model and accepted only after a mechanical floor of acceptance
 cases. Checker synthesis also runs an LLM arbiter (planted-bug study: floor
 0/10, arbiter 6/10); validators do not (no bugs found, tokens ×3).
+
+## Task specs and the fuzzer (`internal/spec`, `internal/fuzz`, `internal/sched`)
+
+A spec is one Python module per task, `data/specs/<id>.py`, written by the
+model on top of the harness-owned `speclib.py` (embedded in the binary,
+reinstalled on every start): `validate(bytes)` over a strict testlib-style
+reader that implements the judge's measured byte rules, and
+`generate(seed, profile)` for the ordered profiles boundary_min, boundary_max,
+degenerate, tiny, small, random, max_size. The floor checks the samples, five
+byte-level mutations per sample, and for every profile five seeds: generate
+within 2 s, validate accepts, the reference survives within the limits, at
+least two seeds differ. The arbiter reviews by default. Every rejection, and
+every reference failure the fuzzer later hits, goes to
+`data/specs/<id>.failures.jsonl` and into the next writer's prompt; a
+reference failure during the run re-synthesises the spec with that input as
+a case the new validate must reject (at most twice per task per run). When a
+spec exists its validate replaces the plain validator in the gate; the plain
+one stays for ablation (`-specs=false`). The model workspace gets `spec.py`
+and `speclib.py` too.
+
+Runner slots are shared through `internal/sched`: gate checks for model
+inputs take any free slot, fuzzer checks only slots beyond `-model-slots`, so
+fuzz work never delays a session that is waiting on its verification.
 
 ## Caches
 
@@ -68,7 +103,7 @@ same input is run against up to six programs, so the reference runs once.
 ## Layout
 
 ```
-cmd/hackagent        CLI: fetch, classify, run, checker, validator, gate, recheck, report, export, env
+cmd/hackagent        CLI: fetch, classify, run, checker, validator, spec, gate, recheck, report, export, env
 internal/model       shared records; Candidate carries the proof it earned
 internal/fetch       scrapes the cabinet
 internal/runner      compile, run, classify WA/TL/RE/ML/CE, CPU time, result cache
@@ -77,7 +112,10 @@ internal/store       append-only proof records, concurrent-safe, export
 internal/agent       text-protocol tool loop with a scratch workspace
 internal/llm         OpenAI-compatible client with the token budget governor
 internal/prompts     strategy catalog and prompt builders
-internal/synth       generate-and-validate loop shared by checker and validator
+internal/synth       generate-and-validate loop shared by checker, validator and spec
+internal/spec        task spec: speclib (strict reader, seeded generator), floor, failure history
+internal/fuzz        harness-side tests generator over the spec, feeds reference failures back
+internal/sched       runner slots with a reserve for model-assisted gate checks
 internal/pipeline    per-pair orchestration, cross-gating
 eval/baseline.go     the one-request baseline, same gate
 ```
@@ -89,6 +127,7 @@ cd agent && go build ./...
 echo -n '<hc_session>' > .hack_cookie
 go run ./cmd/hackagent fetch
 go run ./cmd/hackagent classify
+go run ./cmd/hackagent spec -task 3                       # task spec, cached under data/specs
 go run ./cmd/hackagent run -tasks 1 -solutions 1,2 -workers 2
 go run ./cmd/hackagent report
 go run ./cmd/hackagent gate -task 3 -input some.in        # against all five wrong solutions
