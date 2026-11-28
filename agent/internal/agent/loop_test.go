@@ -119,3 +119,17 @@ func TestParseCallsAcceptsXMLToolTags(t *testing.T) {
 		t.Fatalf("got %+v ok=%v", calls, ok)
 	}
 }
+
+func TestParseCallsAcceptsDeepSeekNativeMarkup(t *testing.T) {
+	reply := "thinking</think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"cmd\" string=\"true\">ls -la && cat a.py</｜DSML｜parameter>\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"path\" string=\"true\">v.py</｜DSML｜parameter>\n<｜DSML｜parameter name=\"content\" string=\"true\">import sys\nprint(1)\n</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
+	calls, ok := parseCalls(reply)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("got %+v ok=%v", calls, ok)
+	}
+	if calls[0].Tool != "bash" || calls[0].Args["cmd"] != "ls -la && cat a.py" {
+		t.Fatalf("bash call %+v", calls[0])
+	}
+	if calls[1].Tool != "write" || calls[1].Args["path"] != "v.py" || calls[1].Args["content"] != "import sys\nprint(1)\n" {
+		t.Fatalf("write call %+v", calls[1])
+	}
+}

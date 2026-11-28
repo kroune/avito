@@ -21,11 +21,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"hackagent/internal/agent"
 	"hackagent/internal/arbiter"
 	"hackagent/internal/checker"
 	"hackagent/internal/fetch"
@@ -377,6 +379,7 @@ func cmdChecker(ctx context.Context, args []string) error {
 	force := fs.Bool("force", false, "synthesise even when the task is classified as unique")
 	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer after the mechanical floor")
 	out := fs.String("out", "", "checker directory, default <dir>/checkers")
+	review := fs.String("review", "", "do not synthesise: run the floor and the arbiter on this checker file and report")
 	fs.Parse(args)
 	if *taskID <= 0 {
 		return fmt.Errorf("--task is required")
@@ -424,6 +427,9 @@ func cmdChecker(ctx context.Context, args []string) error {
 		if err := os.Remove(synth.Path(task.ID)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
+	}
+	if *review != "" {
+		return reviewArtifact(ctx, *task, synth.Spec(), synth.Arbiter, *review, filepath.Join(cdir, "review", strconv.Itoa(task.ID)))
 	}
 	started := time.Now()
 	path, err := synth.Ensure(ctx, *task)
@@ -899,5 +905,48 @@ func cmdValidator(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println(path)
+	return nil
+}
+
+// reviewArtifact applies a spec's floor and, when set, the arbiter to an
+// existing file and prints what each of them decided. It is the tool for
+// measuring what the arbiter adds: plant a bug, see who catches it.
+func reviewArtifact(ctx context.Context, t model.Task, spec synth.Spec, arb synth.Arbiter, file, wsDir string) error {
+	if err := os.RemoveAll(wsDir); err != nil {
+		return err
+	}
+	ws, err := agent.NewWorkspace(wsDir)
+	if err != nil {
+		return err
+	}
+	state, err := spec.Seed(ctx, t, ws)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	artifact := filepath.Join(wsDir, spec.Artifact)
+	if err := os.WriteFile(artifact, raw, 0o644); err != nil {
+		return err
+	}
+	started := time.Now()
+	ferr := spec.Validate(ctx, t, state, artifact)
+	if ferr != nil {
+		log.Printf("floor: REJECT in %s: %v", time.Since(started).Round(time.Millisecond), ferr)
+	} else {
+		log.Printf("floor: accept in %s", time.Since(started).Round(time.Millisecond))
+	}
+	if arb == nil {
+		return nil
+	}
+	started = time.Now()
+	used, aerr := arb.Review(ctx, t, spec, state, artifact, wsDir+"-arbiter")
+	if aerr != nil {
+		log.Printf("arbiter: REJECT in %s, %d/%d tokens: %v", time.Since(started).Round(time.Second), used.InputTokens, used.OutputTokens, aerr)
+	} else {
+		log.Printf("arbiter: accept in %s, %d/%d tokens", time.Since(started).Round(time.Second), used.InputTokens, used.OutputTokens)
+	}
 	return nil
 }

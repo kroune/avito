@@ -187,7 +187,7 @@ type Call struct {
 // parseCalls extracts every ```tool fenced block from a reply. It is tolerant of
 // surrounding prose and of a trailing comma in the JSON object.
 func parseCalls(reply string) ([]Call, bool) {
-	var calls []Call
+	calls := parseNativeCalls(reply)
 	for _, raw := range toolBlocks(reply) {
 		var c Call
 		if err := json.Unmarshal([]byte(raw), &c); err != nil {
@@ -210,6 +210,69 @@ func parseCalls(reply string) ([]Call, bool) {
 		calls = append(calls, c)
 	}
 	return calls, len(calls) > 0
+}
+
+// parseNativeCalls reads the markup DeepSeek emits when it decides to use its
+// own tool-call format instead of the protocol it was given:
+//
+//	<｜DSML｜invoke name="bash">
+//	<｜DSML｜parameter name="cmd" string="true">ls</｜DSML｜parameter>
+//	</｜DSML｜invoke>
+//
+// A reply in that shape carries the same intent as a fenced block, and a
+// model that has slipped into it tends to stay there for the rest of the
+// session, so refusing it wastes every remaining turn.
+func parseNativeCalls(reply string) []Call {
+	const inv, invEnd, par, parEnd = "<｜DSML｜invoke name=\"", "</｜DSML｜invoke>", "<｜DSML｜parameter name=\"", "</｜DSML｜parameter>"
+	var calls []Call
+	rest := reply
+	for {
+		i := strings.Index(rest, inv)
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len(inv):]
+		q := strings.Index(rest, "\"")
+		if q < 0 {
+			break
+		}
+		c := Call{Tool: rest[:q], Args: map[string]any{}}
+		end := strings.Index(rest, invEnd)
+		body := rest
+		if end >= 0 {
+			body = rest[:end]
+			rest = rest[end+len(invEnd):]
+		} else {
+			rest = ""
+		}
+		for {
+			j := strings.Index(body, par)
+			if j < 0 {
+				break
+			}
+			body = body[j+len(par):]
+			q := strings.Index(body, "\"")
+			if q < 0 {
+				break
+			}
+			name := body[:q]
+			gt := strings.Index(body, ">")
+			if gt < 0 {
+				break
+			}
+			body = body[gt+1:]
+			k := strings.Index(body, parEnd)
+			if k < 0 {
+				break
+			}
+			c.Args[name] = body[:k]
+			body = body[k+len(parEnd):]
+		}
+		if c.Tool != "" {
+			calls = append(calls, c)
+		}
+	}
+	return calls
 }
 
 // toolBlocks extracts the raw JSON of every tool block in a reply. The
