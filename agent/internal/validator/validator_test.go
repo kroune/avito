@@ -444,7 +444,7 @@ func TestSeedWorkspaceFiles(t *testing.T) {
 
 func TestPromptsMentionContract(t *testing.T) {
 	sys := systemPrompt()
-	for _, want := range []string{"```tool", "python3 validator.py <input_file>", "exit 1", "exit 2", "harness.py", "finish", "4300", "canonicalises", "correct.EXT", "40-digit", "xyz"} {
+	for _, want := range []string{"```tool", "python3 validator.py <input_file>", "exit 1", "exit 2", "harness.py", "finish", "4300", "byte rules", "correct.EXT", "40-digit", "xyz"} {
 		if !strings.Contains(sys, want) {
 			t.Fatalf("system prompt lacks %q", want)
 		}
