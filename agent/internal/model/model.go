@@ -108,19 +108,32 @@ type Evidence struct {
 
 // Candidate is a single proposed countertest plus the proof it carries.
 type Candidate struct {
-	ID         string    `json:"id"`
-	TaskID     int       `json:"task_id"`
-	Target     string    `json:"target"` // solution name, e.g. "1-3"
-	Strategy   string    `json:"strategy"`
-	InputPath  string    `json:"input_path"`
-	InputSHA   string    `json:"input_sha"`
-	InputBytes int       `json:"input_bytes"`
-	InputLines int       `json:"input_lines"`
-	Evidence   Evidence  `json:"evidence"`
-	Score      float64   `json:"score"`
-	Accepted   bool      `json:"accepted"`
-	Reject     string    `json:"reject,omitempty"`
-	Notes      string    `json:"notes,omitempty"`
+	ID         string   `json:"id"`
+	TaskID     int      `json:"task_id"`
+	Target     string   `json:"target"` // solution name, e.g. "1-3"
+	Strategy   string   `json:"strategy"`
+	InputPath  string   `json:"input_path"`
+	InputSHA   string   `json:"input_sha"`
+	InputBytes int      `json:"input_bytes"`
+	InputLines int      `json:"input_lines"`
+	Evidence   Evidence `json:"evidence"`
+	Score      float64  `json:"score"`
+	Accepted   bool     `json:"accepted"`
+	Reject     string   `json:"reject,omitempty"`
+	Notes      string   `json:"notes,omitempty"`
+	// BugClass and Hypothesis come from the triage step and explain why this
+	// strategy was chosen for this solution.
+	BugClass   string `json:"bug_class,omitempty"`
+	Hypothesis string `json:"hypothesis,omitempty"`
+	// TokensIn and TokensOut are the model tokens spent on this pair up to and
+	// including the strategy that produced the candidate.
+	TokensIn  int `json:"tokens_in,omitempty"`
+	TokensOut int `json:"tokens_out,omitempty"`
+	// Attempts counts candidate inputs that went through the gate for this
+	// pair before this one, and Strategies how many strategies were started.
+	Attempts   int       `json:"attempts,omitempty"`
+	Strategies int       `json:"strategies_tried,omitempty"`
+	ElapsedMS  int64     `json:"elapsed_ms,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 

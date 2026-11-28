@@ -9,15 +9,17 @@ import (
 
 func TestParseCalls(t *testing.T) {
 	cases := []struct {
-		name string
+		name  string
 		reply string
-		want int
-		tool string
+		want  int
+		tool  string
 	}{
 		{"plain", "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"a.py\"}}\n```", 1, "write"},
 		{"with prose", "I will write it now.\n```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}\n```\nThen check.", 1, "bash"},
 		{"several", "```tool\n{\"tool\":\"write\",\"args\":{}}\n```\ntext\n```tool\n{\"tool\":\"finish\",\"args\":{}}\n```", 2, "write"},
 		{"trailing comma", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\",},}\n```", 1, "bash"},
+		{"missing closing brace", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"python3 correct.py < case.txt\"}\n```", 1, "bash"},
+		{"missing two braces", "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"a.py\",\"content\":\"x = {1: 2}\"\n```", 1, "write"},
 		{"none", "I have no idea what to do.", 0, ""},
 		{"bad json", "```tool\nnot json at all\n```", 0, ""},
 	}
@@ -81,5 +83,31 @@ func TestBashAndWriteTools(t *testing.T) {
 	read, err := tools["read"].Run(ctx, map[string]any{"path": "gen.py"})
 	if err != nil || !strings.Contains(read, "41+1") {
 		t.Fatalf("read returned %q err %v", read, err)
+	}
+}
+
+func TestBashKillsGrandchildren(t *testing.T) {
+	ws, err := NewWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws.BashWall = 1 * time.Second
+	var bash Tool
+	for _, tl := range ws.Tools() {
+		if tl.Name == "bash" {
+			bash = tl
+		}
+	}
+	start := time.Now()
+	// A pipeline whose grandchild would keep the pipe open for a minute.
+	out, err := bash.Run(context.Background(), map[string]any{"cmd": "python3 -c 'import time; time.sleep(60)' | cat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 6*time.Second {
+		t.Fatalf("bash tool hung for %s on a grandchild: %q", d, out)
+	}
+	if !strings.Contains(out, "timeout") {
+		t.Fatalf("timeout not reported: %q", out)
 	}
 }

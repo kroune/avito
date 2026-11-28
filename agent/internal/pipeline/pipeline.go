@@ -35,9 +35,10 @@ type Options struct {
 	Gate          *verify.Gate
 	Store         *store.Store
 	LLM           *llm.Client
-	MaxSeeds      int // generator samples per verification round
-	Rounds        int // feedback rounds per strategy
-	MaxStrategies int // strategies tried per pair
+	NoTriage      bool // skip the diagnosis request (ablation)
+	MaxSeeds      int  // generator samples per verification round
+	Rounds        int  // feedback rounds per strategy
+	MaxStrategies int  // strategies tried per pair
 	PairBudget    time.Duration
 	GenTimeout    time.Duration
 	Logf          func(format string, args ...any)
@@ -69,13 +70,15 @@ func (o *Options) defaults() {
 
 // PairResult reports what happened for one pair.
 type PairResult struct {
-	TaskID   int
-	Target   string
-	Found    bool
-	Strategy string
-	Attempts int
-	Rounds   int
-	Err      error
+	TaskID    int
+	Target    string
+	Found     bool
+	Strategy  string
+	Attempts  int
+	Rounds    int
+	InTokens  int
+	OutTokens int
+	Err       error
 }
 
 // RunPair attacks one broken solution and returns the accepted candidate.
@@ -85,19 +88,26 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	ctx, cancel := context.WithTimeout(ctx, o.PairBudget)
 	defer cancel()
 
-	plan := planStrategies(t, target)
+	triage := o.triage(ctx, t, target)
+	plan := planStrategies(t, target, triage)
 	if len(plan) > o.MaxStrategies {
 		plan = plan[:o.MaxStrategies]
 	}
-	for _, st := range plan {
+	o.logf("[%d-%s] triage: class=%s confidence=%s plan=%s hypothesis=%q",
+		t.ID, shortName(t.ID, target.Name), triage.BugClass, triage.Confidence, planNames(plan), triage.Hypothesis)
+	started := time.Now()
+	for i, st := range plan {
 		if ctx.Err() != nil {
 			res.Err = ctx.Err()
 			return res
 		}
 		o.logf("[%d-%s] strategy %s", t.ID, shortName(t.ID, target.Name), st.Name)
-		cand, ok, attempts, rounds, err := o.runStrategy(ctx, t, target, st)
+		out := o.runStrategy(ctx, t, target, st)
+		cand, ok, attempts, rounds, err := out.cand, out.found, out.attempts, out.rounds, out.err
 		res.Attempts += attempts
 		res.Rounds += rounds
+		res.InTokens += out.usage.InputTokens
+		res.OutTokens += out.usage.OutputTokens
 		if err != nil && ctx.Err() == nil {
 			res.Err = err
 		}
@@ -105,6 +115,14 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			res.Found = true
 			res.Strategy = st.Name
 			cand.Strategy = st.Name
+			cand.BugClass = triage.BugClass
+			cand.Hypothesis = triage.Hypothesis
+			cand.TokensIn = res.InTokens
+			cand.TokensOut = res.OutTokens
+			cand.Attempts = res.Attempts
+			cand.Strategies = i + 1
+			cand.ElapsedMS = time.Since(started).Milliseconds()
+			cand.CreatedAt = time.Now()
 			if err := o.Store.Append(cand); err != nil {
 				res.Err = err
 			}
@@ -114,32 +132,67 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			return res
 		}
 	}
-	o.logf("[%d-%s] nothing proven after %d attempts", t.ID, shortName(t.ID, target.Name), res.Attempts)
+	o.logf("[%d-%s] nothing proven after %d attempts, %d strategies, %d/%d tokens",
+		t.ID, shortName(t.ID, target.Name), res.Attempts, len(plan), res.InTokens, res.OutTokens)
+	// A miss is recorded too: the error analysis needs to know what was tried.
+	_ = o.Store.Append(model.Candidate{
+		TaskID:     t.ID,
+		Target:     target.Name,
+		Strategy:   "none",
+		Accepted:   false,
+		Reject:     "no strategy produced a proven countertest",
+		BugClass:   triage.BugClass,
+		Hypothesis: triage.Hypothesis,
+		TokensIn:   res.InTokens,
+		TokensOut:  res.OutTokens,
+		Attempts:   res.Attempts,
+		Strategies: len(plan),
+		ElapsedMS:  time.Since(started).Milliseconds(),
+		CreatedAt:  time.Now(),
+	})
 	return res
 }
 
-func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy) (model.Candidate, bool, int, int, error) {
+type strategyOutcome struct {
+	cand     model.Candidate
+	found    bool
+	attempts int
+	rounds   int
+	usage    llm.Usage
+	err      error
+}
+
+func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy) strategyOutcome {
+	cand, found, attempts, rounds, usage, err := o.runStrategyInner(ctx, t, target, st)
+	return strategyOutcome{cand: cand, found: found, attempts: attempts, rounds: rounds, usage: usage, err: err}
+}
+
+func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy) (model.Candidate, bool, int, int, llm.Usage, error) {
 	dir := filepath.Join(o.WorkDir, fmt.Sprintf("%d-%s", t.ID, shortName(t.ID, target.Name)), st.Name)
+	var usage llm.Usage
 	ws, err := agent.NewWorkspace(dir)
 	if err != nil {
-		return model.Candidate{}, false, 0, 0, err
+		return model.Candidate{}, false, 0, 0, usage, err
 	}
 	if err := seedWorkspace(t, target, ws); err != nil {
-		return model.Candidate{}, false, 0, 0, err
+		return model.Candidate{}, false, 0, 0, usage, err
 	}
 	// The harness owns the verification loop, so the scratch directory only
 	// keeps artifacts the model itself wrote.
 	loop := &agent.Loop{
-		LLM:      o.LLM,
-		Tools:    ws.Tools(),
-		MaxTurns: 8,
-		MaxWall:  4 * time.Minute,
-		Log:      o.Logf,
-		Hook:     transcriptHook(filepath.Join(dir, "transcript.jsonl")),
+		LLM:            o.LLM,
+		Tools:          ws.Tools(),
+		MaxTurns:       7,
+		MaxWall:        4 * time.Minute,
+		MaxResultChars: 3500,
+		Log:            o.Logf,
+		Hook:           transcriptHook(filepath.Join(dir, "transcript.jsonl")),
 	}
 	sess := agent.NewSession(loop, prompts.System(), prompts.Attack(t, target, st))
 
 	ev, err := sess.Step(ctx)
+	usage.InputTokens += ev.Usage.InputTokens
+	usage.OutputTokens += ev.Usage.OutputTokens
 	rounds := 0
 	attempts := 0
 	for {
@@ -147,10 +200,10 @@ func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.So
 		reports, cand, found := o.verifyRound(ctx, t, target, st, ws, ev)
 		attempts += len(reports)
 		if found {
-			return cand, true, attempts, rounds, nil
+			return cand, true, attempts, rounds, usage, nil
 		}
 		if err != nil || ctx.Err() != nil {
-			return model.Candidate{}, false, attempts, rounds, err
+			return model.Candidate{}, false, attempts, rounds, usage, err
 		}
 		if rounds >= o.Rounds {
 			break
@@ -160,8 +213,10 @@ func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.So
 			notes = "previous attempt ended with: " + ev.Err
 		}
 		ev, err = sess.Continue(ctx, prompts.Feedback(rounds, reports, notes))
+		usage.InputTokens += ev.Usage.InputTokens
+		usage.OutputTokens += ev.Usage.OutputTokens
 	}
-	return model.Candidate{}, false, attempts, rounds, err
+	return model.Candidate{}, false, attempts, rounds, usage, err
 }
 
 // verifyRound runs the artifact produced by one model session and returns a
@@ -169,7 +224,12 @@ func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.So
 func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, ws *agent.Workspace, ev agent.Event) ([]prompts.AttemptReport, model.Candidate, bool) {
 	artifact := strings.TrimSpace(ev.Artifact)
 	if artifact == "" {
-		artifact = defaultArtifact(st.Kind)
+		// The session ended without finish. Whatever the model left behind is
+		// still worth a look: a half-finished generator often already hits.
+		artifact = harvestArtifact(ws.Root, st.Kind)
+		if artifact == "" {
+			artifact = defaultArtifact(st.Kind)
+		}
 	}
 	path, err := ws.Resolve(artifact)
 	if err != nil {
@@ -185,16 +245,12 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 	// falls back to being used as a case.
 	var inputs []string
 	var genErr string
-	useGenerator := st.Kind != prompts.ArtifactCase && strings.HasSuffix(artifact, ".py")
-	if useGenerator {
+	if strings.HasSuffix(artifact, ".py") {
+		// Python is always a generator. A generator that produces nothing is a
+		// failed attempt, never a literal case: its source would be fed to the
+		// reference as input, and a lenient reader turns that into a false hack.
 		inputs, genErr = o.sampleGenerator(ctx, ws, path, st)
-		if len(inputs) == 0 {
-			o.logf("[%d-%s] %s did not behave as a generator (%s), using it as a literal case",
-				t.ID, shortName(t.ID, target.Name), artifact, genErr)
-			useGenerator = false
-		}
-	}
-	if !useGenerator {
+	} else {
 		inputs = []string{path}
 	}
 	if len(inputs) == 0 {
@@ -284,6 +340,10 @@ func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) err
 		files[fmt.Sprintf("samples/%d.in", i+1)] = sm.Input + "\n"
 		files[fmt.Sprintf("samples/%d.out", i+1)] = sm.Output + "\n"
 	}
+	// Uniform launchers: the model runs ./correct.sh and ./target.sh and never
+	// has to know or guess how a C++ file is compiled.
+	files["correct.sh"] = launcher("correct", t.Correct.Lang)
+	files["target.sh"] = launcher("target", target.Lang)
 	for name, body := range files {
 		path, err := ws.Resolve(name)
 		if err != nil {
@@ -292,11 +352,31 @@ func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) err
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if strings.HasSuffix(name, ".sh") {
+			mode = 0o755
+		}
+		if err := os.WriteFile(path, []byte(body), mode); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// launcher returns a shell script that runs one seeded solution on stdin,
+// compiling C++ once with the same flags the gate uses.
+func launcher(base, lang string) string {
+	if lang == "cpp" {
+		return "#!/bin/sh\n" +
+			"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
+			"if [ ! -x \"$d/" + base + ".bin\" ] || [ \"$d/" + base + ".cpp\" -nt \"$d/" + base + ".bin\" ]; then\n" +
+			"  g++ -O2 -std=c++17 -o \"$d/" + base + ".bin\" \"$d/" + base + ".cpp\" || exit 97\n" +
+			"fi\n" +
+			"exec \"$d/" + base + ".bin\" \"$@\"\n"
+	}
+	return "#!/bin/sh\n" +
+		"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
+		"exec python3 \"$d/" + base + ".py\" \"$@\"\n"
 }
 
 // transcriptHook appends every message of an agent session to a JSONL file, so a
@@ -342,6 +422,7 @@ func (o *Options) sampleGenerator(ctx context.Context, ws *agent.Workspace, genP
 		seedStr := fmt.Sprintf("%d", seed)
 		cctx, cancel := context.WithTimeout(ctx, o.GenTimeout)
 		cmd := exec.CommandContext(cctx, "python3", genPath, seedStr)
+		agent.IsolateProcess(cmd)
 		cmd.Dir = ws.Root
 		cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
 		var stderr bytes.Buffer
@@ -379,6 +460,50 @@ func (o *Options) sampleGenerator(ctx context.Context, ws *agent.Workspace, genP
 	return paths, lastErr
 }
 
+// harvestArtifact picks the most plausible artifact left in a workspace whose
+// session did not call finish: the newest generator-looking Python file, else
+// the newest small input-looking file. Seeded material is never picked.
+func harvestArtifact(root string, kind prompts.ArtifactKind) string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	seeded := map[string]bool{
+		"correct.py": true, "correct.cpp": true, "correct.sh": true, "correct.bin": true,
+		"target.py": true, "target.cpp": true, "target.sh": true, "target.bin": true,
+		"statement.md": true, "transcript.jsonl": true,
+	}
+	var bestGen, bestCase string
+	var genTime, caseTime time.Time
+	for _, e := range entries {
+		if e.IsDir() || seeded[e.Name()] {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, ".py"):
+			if info.ModTime().After(genTime) {
+				bestGen, genTime = name, info.ModTime()
+			}
+		case strings.HasSuffix(name, ".in") || strings.HasSuffix(name, ".txt"):
+			if info.Size() > 0 && info.ModTime().After(caseTime) {
+				bestCase, caseTime = name, info.ModTime()
+			}
+		}
+	}
+	if kind == prompts.ArtifactCase && bestCase != "" {
+		return bestCase
+	}
+	if bestGen != "" {
+		return bestGen
+	}
+	return bestCase
+}
+
 func defaultArtifact(kind prompts.ArtifactKind) string {
 	if kind == prompts.ArtifactCase {
 		return "case.in"
@@ -401,11 +526,86 @@ func shortName(taskID int, name string) string {
 	return name
 }
 
-// planStrategies orders the attacks for one target. A single ordering for every
-// pair would be wasteful: timeouts only make sense when the code is superlinear,
-// while handcrafted cases only pay off when the bug is visible in the source.
-func planStrategies(t model.Task, target model.Solution) []prompts.Strategy {
+// triage asks the model once what is wrong with the target. A failed or
+// malformed answer degrades to the static plan, never to an error.
+func (o *Options) triage(ctx context.Context, t model.Task, target model.Solution) prompts.Triage {
+	if o.LLM == nil || o.NoTriage {
+		return prompts.Triage{BugClass: "unknown"}
+	}
+	parts := prompts.TriagePrompt(t, target)
+	resp, err := o.LLM.Complete(ctx, []llm.Message{
+		{Role: "system", Content: parts[0]},
+		{Role: "user", Content: parts[1]},
+	})
+	if err != nil {
+		o.logf("[%d-%s] triage failed: %v", t.ID, shortName(t.ID, target.Name), err)
+		return prompts.Triage{BugClass: "unknown"}
+	}
+	tr, ok := parseTriage(resp.Content)
+	if !ok {
+		return prompts.Triage{BugClass: "unknown", Hypothesis: strings.TrimSpace(truncateStr(resp.Content, 200))}
+	}
+	return tr
+}
+
+func parseTriage(s string) (prompts.Triage, bool) {
+	i := strings.Index(s, "{")
+	j := strings.LastIndex(s, "}")
+	if i < 0 || j <= i {
+		return prompts.Triage{}, false
+	}
+	var tr prompts.Triage
+	if err := json.Unmarshal([]byte(s[i:j+1]), &tr); err != nil {
+		return prompts.Triage{}, false
+	}
+	known := map[string]bool{}
+	for _, c := range prompts.BugClasses {
+		known[c] = true
+	}
+	if !known[tr.BugClass] {
+		tr.BugClass = "unknown"
+	}
+	var clean []string
+	for _, n := range tr.Strategies {
+		if _, ok := prompts.Lookup(n); ok {
+			clean = append(clean, n)
+		}
+	}
+	tr.Strategies = clean
+	return tr, true
+}
+
+func planNames(plan []prompts.Strategy) string {
+	names := make([]string, 0, len(plan))
+	for _, s := range plan {
+		names = append(names, s.Name)
+	}
+	return strings.Join(names, ">")
+}
+
+func truncateStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// planStrategies orders the attacks for one target. The triage order comes
+// first when it exists; the static tail guarantees that a wrong diagnosis still
+// leaves the cheap, broad strategies in the plan.
+func planStrategies(t model.Task, target model.Solution, triage prompts.Triage) []prompts.Strategy {
 	var names []string
+	names = append(names, triage.Strategies...)
+	switch triage.BugClass {
+	case "complexity":
+		names = append(names, "gen_tl_worstcase")
+	case "boundary", "missing_case", "hardcoded_limit":
+		names = append(names, "gen_boundary", "gen_exhaustive_small")
+	case "overflow":
+		names = append(names, "gen_extremes")
+	case "precision", "io_format", "uninitialized":
+		names = append(names, "case_handcrafted")
+	}
 	names = append(names, "gen_families", "gen_boundary")
 	// A timeout attack is cheap to try and decisive when it lands, but it only
 	// makes sense when there is a loop whose bound comes from the input.

@@ -28,12 +28,13 @@ Every input must satisfy the statement's constraints and promises exactly. An in
 
 ## Your working directory
 These files already exist and are the only trustworthy ones:
-- correct.EXT: the author's solution for this problem. Run it instead of writing your own reference.
-- target.EXT: the wrong solution you are attacking, byte for byte as the judge will run it.
+- ./correct.sh: runs the author's solution on stdin (compiles it first when it is C++). Use it instead of writing your own reference.
+- ./target.sh: runs the wrong solution you are attacking, byte for byte as the judge will run it.
+- correct.EXT and target.EXT: their sources, EXT is py or cpp.
 - statement.md: the statement.
 - samples/N.in and samples/N.out: the published samples, which the correct solution already passes.
 
-EXT is py or cpp depending on the problem. There is no timeout(1) binary on this machine; use short inputs, or wrap the run in a small Python timer.
+Typical check: ./correct.sh < case.txt; ./target.sh < case.txt. There is no timeout(1) binary on this machine; keep inputs small while exploring, and measure a timeout candidate with: time ./target.sh < big.txt
 
 ## Tool protocol
 You act by emitting exactly one fenced block per reply, tagged tool, holding one JSON object. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".

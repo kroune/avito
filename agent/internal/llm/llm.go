@@ -46,10 +46,10 @@ type Response struct {
 // Config describes one endpoint profile.
 type Config struct {
 	Name       string
-	BaseURL    string            // ends without /chat/completions
+	BaseURL    string // ends without /chat/completions
 	Model      string
-	APIKey     string            // used as Bearer when HeaderName is empty
-	HeaderName string            // e.g. "Nestor-Token"
+	APIKey     string // used as Bearer when HeaderName is empty
+	HeaderName string // e.g. "Nestor-Token"
 	Headers    map[string]string
 	Timeout    time.Duration
 	MaxTokens  int
@@ -67,7 +67,7 @@ func FromEnv() Config {
 			Model:      envOr("HACK_LLM_MODEL", "tgpt/deepseek-v4-flash-0731"),
 			HeaderName: "Nestor-Token",
 			Timeout:    300 * time.Second,
-			MaxTokens:  8192,
+			MaxTokens:  4096,
 		}
 		c.APIKey = os.Getenv("NESTOR_TOKEN")
 		if c.APIKey == "" {
@@ -90,7 +90,7 @@ func FromEnv() Config {
 			Model:     envOr("HACK_LLM_MODEL", "Qwen/Qwen3-Coder-Next"),
 			APIKey:    envOr("HACK_TEAM_KEY", ""),
 			Timeout:   300 * time.Second,
-			MaxTokens: 8192,
+			MaxTokens: 4096,
 		}
 	}
 }
@@ -310,11 +310,18 @@ type event struct {
 // BudgetFromEnv reads caps from the environment, falling back to the published
 // contest quotas.
 func BudgetFromEnv() *Budget {
+	// The published caps only bind the contest endpoint. Development endpoints
+	// are still metered, so the same numbers can be compared, but they never
+	// block.
+	inHour, outHour, inTotal, outTotal := 250_000, 500_000, 1_900_000, 1_360_000
+	if p := os.Getenv("HACK_LLM_PROFILE"); p != "" && p != "contest" {
+		inHour, outHour, inTotal, outTotal = 1<<40, 1<<40, 1<<40, 1<<40
+	}
 	return &Budget{
-		InPerHour:  envInt("HACK_BUDGET_IN_HOUR", 250_000),
-		OutPerHour: envInt("HACK_BUDGET_OUT_HOUR", 500_000),
-		InTotal:    envInt("HACK_BUDGET_IN_TOTAL", 1_900_000),
-		OutTotal:   envInt("HACK_BUDGET_OUT_TOTAL", 1_360_000),
+		InPerHour:  envInt("HACK_BUDGET_IN_HOUR", inHour),
+		OutPerHour: envInt("HACK_BUDGET_OUT_HOUR", outHour),
+		InTotal:    envInt("HACK_BUDGET_IN_TOTAL", inTotal),
+		OutTotal:   envInt("HACK_BUDGET_OUT_TOTAL", outTotal),
 		Path:       os.Getenv("HACK_BUDGET_PATH"),
 	}
 }

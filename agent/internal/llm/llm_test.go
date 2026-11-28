@@ -116,6 +116,17 @@ func TestFailedCallKeepsReservation(t *testing.T) {
 	}
 }
 
+func TestBudgetCapsFollowProfile(t *testing.T) {
+	t.Setenv("HACK_LLM_PROFILE", "nessy")
+	if b := BudgetFromEnv(); b.InPerHour < 1<<30 {
+		t.Fatalf("development profile must not block: %d", b.InPerHour)
+	}
+	t.Setenv("HACK_LLM_PROFILE", "contest")
+	if b := BudgetFromEnv(); b.InPerHour != 250_000 || b.InTotal != 1_900_000 {
+		t.Fatalf("contest caps %+v", b)
+	}
+}
+
 func TestFromEnvProfile(t *testing.T) {
 	t.Setenv("HACK_LLM_PROFILE", "nessy")
 	t.Setenv("NESTOR_TOKEN", "abc")

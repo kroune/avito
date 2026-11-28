@@ -128,7 +128,7 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 			}
 			results = append(results, fmt.Sprintf("[%s] %s", c.Tool, truncate(out, s.l.MaxResultChars)))
 		}
-		rendered := renderResults(results)
+		rendered := renderResults(results, turn+1, s.l.MaxTurns)
 		s.msgs = append(s.msgs, llm.Message{Role: "user", Content: rendered})
 		s.l.hook("result", rendered)
 	}
@@ -187,7 +187,8 @@ func parseCalls(reply string) ([]Call, bool) {
 		var c Call
 		if err := json.Unmarshal([]byte(raw), &c); err != nil {
 			var loose map[string]any
-			if err2 := json.Unmarshal([]byte(trimTrailingCommas(raw)), &loose); err2 != nil {
+			repaired := balanceBraces(trimTrailingCommas(raw))
+			if err2 := json.Unmarshal([]byte(repaired), &loose); err2 != nil {
 				continue
 			}
 			c.Tool = str(loose["tool"])
@@ -235,7 +236,49 @@ func trimTrailingCommas(s string) string {
 	return b.String()
 }
 
-func renderResults(results []string) string {
+// balanceBraces appends the closing braces and brackets a JSON object is
+// missing. Models reliably drop the last brace of a nested object; the content
+// inside strings is skipped so that braces in code do not count.
+func balanceBraces(s string) string {
+	var stack []byte
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			switch {
+			case esc:
+				esc = false
+			case ch == '\\':
+				esc = true
+			case ch == '"':
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) > 0 && stack[len(stack)-1] == ch {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	if inStr {
+		s += "\""
+	}
+	for i := len(stack) - 1; i >= 0; i-- {
+		s += string(stack[i])
+	}
+	return s
+}
+
+func renderResults(results []string, used, max int) string {
 	var b strings.Builder
 	b.WriteString("Results of your tool calls:\n\n")
 	for _, r := range results {
@@ -243,7 +286,15 @@ func renderResults(results []string) string {
 		b.WriteString(r)
 		b.WriteString("\n```\n\n")
 	}
-	b.WriteString("Continue. Reply with one ```tool block per action.")
+	left := max - used
+	switch {
+	case left <= 1:
+		b.WriteString("This is your last turn: call finish now with the best artifact you have, even if it is not verified.")
+	case left == 2:
+		b.WriteString("Two turns left. Finish on the next turn unless one more check is essential.")
+	default:
+		fmt.Fprintf(&b, "Turn %d of %d. Continue. Reply with one ```tool block per action.", used, max)
+	}
 	return b.String()
 }
 

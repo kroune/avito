@@ -105,6 +105,7 @@ func (w *Workspace) Tools() []Tool {
 				cctx, cancel := context.WithTimeout(ctx, wall)
 				defer cancel()
 				cmd := exec.CommandContext(cctx, "bash", "-lc", cmdStr)
+				IsolateProcess(cmd)
 				cmd.Dir = w.Root
 				cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1")
 				var out limited

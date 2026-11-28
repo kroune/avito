@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"hackagent/internal/checker"
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
 )
@@ -33,6 +34,11 @@ type Gate struct {
 	Repeats int
 	// MaxInputBytes caps candidate size when the statement states a limit.
 	MaxInputBytes int
+
+	// CheckerFor returns the path of a validated checker for the task, or "" when
+	// none exists. When it returns a path, multi-answer tasks use it instead of
+	// refusing output differences.
+	CheckerFor func(t model.Task) string
 }
 
 // Result of one gate check.
@@ -148,8 +154,30 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 			return res, nil
 		}
 		if g.isMultiAnswer(t) {
-			res.Reason = "outputs differ from the reference (" + diffNote(ref.Stdout, targetRes.Stdout) +
-				"), but the problem may have several correct answers; a difference is not proof without a checker"
+			path := ""
+			if g.CheckerFor != nil {
+				path = g.CheckerFor(t)
+			}
+			if path == "" {
+				res.Reason = "outputs differ from the reference (" + diffNote(ref.Stdout, targetRes.Stdout) +
+					"), but the problem may have several correct answers; a difference is not proof without a checker"
+				return res, nil
+			}
+			// A checker error is never evidence: the only accepted outcome is an
+			// explicit rejection of the target's output.
+			ok, reason, err := checker.Run(ctx, path, canonPath, ref.Stdout, targetRes.Stdout)
+			if err != nil {
+				res.Reason = "checker failed: " + err.Error()
+				return res, nil
+			}
+			if ok {
+				res.Reason = "checker accepts the target's output"
+				return res, nil
+			}
+			res.Accepted = true
+			res.Candidate.Evidence.TargetVerdict = model.VerdictWA
+			res.Candidate.Score = 75
+			res.Candidate.Notes = "checker rejected target output: " + reason
 			return res, nil
 		}
 		res.Accepted = true

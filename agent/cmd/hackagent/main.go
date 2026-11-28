@@ -5,6 +5,7 @@
 //	hackagent fetch     download problems and solutions from the contest UI
 //	hackagent classify  decide per problem whether several answers are correct
 //	hackagent run       attack broken solutions and store proven countertests
+//	hackagent checker   synthesise and validate the output checker of one problem
 //	hackagent gate      check a single input against a single solution
 //	hackagent report    summarise what is proven so far
 //	hackagent export    write submission files
@@ -19,11 +20,13 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"hackagent/internal/checker"
 	"hackagent/internal/fetch"
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
@@ -59,6 +62,8 @@ func main() {
 		err = cmdClassify(ctx, os.Args[2:])
 	case "run":
 		err = cmdRun(ctx, os.Args[2:])
+	case "checker":
+		err = cmdChecker(ctx, os.Args[2:])
 	case "gate":
 		err = cmdGate(ctx, os.Args[2:])
 	case "report":
@@ -81,6 +86,7 @@ func usage() {
   fetch     download problems and solutions
   classify  detect problems with several correct answers
   run       attack broken solutions
+  checker   synthesise and validate the output checker of one problem
   gate      check one input file against one solution
   report    summarise the store
   export    write submission files
@@ -177,9 +183,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	rounds := fs.Int("rounds", 2, "verification rounds per strategy")
 	maxStrategies := fs.Int("max-strategies", 4, "strategies tried per pair")
 	budget := fs.Duration("pair-budget", 12*time.Minute, "wall clock per pair")
-	only := fs.String("only-pending", "", "ignore pairs already proven")
+	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest")
 	fs.Parse(args)
-	_ = only
 
 	tasks, err := fetch.LoadManifest(*dir)
 	if err != nil {
@@ -237,12 +242,40 @@ func cmdRun(ctx context.Context, args []string) error {
 			if len(solSel) > 0 && !solSel[solutionNumber(t.ID, sol.Name)] {
 				continue
 			}
+			if *onlyPending {
+				if _, ok := st.Best(t.ID, sol.Name); ok {
+					continue
+				}
+			}
 			jobs = append(jobs, job{t: t, sol: sol})
 		}
 	}
 	if len(jobs) == 0 {
 		return fmt.Errorf("no pairs selected")
 	}
+
+	// Multi-answer tasks are only hackable by output difference once a validated
+	// checker exists. Synthesis runs before the workers so that every pair of a
+	// task sees the same checker; a failure just leaves that task without one.
+	synth := &checker.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "checkers"), Logf: log.Printf}
+	ensured := map[int]bool{}
+	for _, j := range jobs {
+		if ensured[j.t.ID] || !checker.NeedsChecker(j.t) {
+			continue
+		}
+		ensured[j.t.ID] = true
+		path, err := synth.Ensure(ctx, j.t)
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err()
+		case err != nil:
+			log.Printf("task %d: no checker, output differences stay unproven: %v", j.t.ID, err)
+		default:
+			log.Printf("task %d: checker %s", j.t.ID, path)
+		}
+	}
+	gate.CheckerFor = synth.Cached
+
 	log.Printf("running %d pairs with %d workers, model %s", len(jobs), *workers, client.Model())
 
 	sem := make(chan struct{}, *workers)
@@ -264,7 +297,7 @@ func cmdRun(ctx context.Context, args []string) error {
 				failed++
 			}
 			if res.Err != nil {
-				log.Printf("[%d-%s] stopped: %v", res.TaskID, res.Target, res.Err)
+				log.Printf("[%s] stopped: %v", res.Target, res.Err)
 			}
 			log.Printf("progress: proven %d, not proven %d of %d", found, failed, len(jobs))
 		}(j)
@@ -275,6 +308,65 @@ func cmdRun(ctx context.Context, args []string) error {
 	// setting it once per run is fine because every task in this contest has the
 	// same limits.
 	log.Printf("done: proven %d, not proven %d", found, failed)
+	return nil
+}
+
+func cmdChecker(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("checker", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	taskID := fs.Int("task", 0, "problem id")
+	fresh := fs.Bool("fresh", false, "discard a cached checker and synthesise again")
+	force := fs.Bool("force", false, "synthesise even when the task is classified as unique")
+	fs.Parse(args)
+	if *taskID <= 0 {
+		return fmt.Errorf("--task is required")
+	}
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	if modes, err := readModes(filepath.Join(*dir, "answer-modes.json")); err == nil {
+		for i := range tasks {
+			if m, ok := modes[tasks[i].ID]; ok {
+				tasks[i].AnswerMode = model.AnswerMode(m)
+			}
+		}
+	}
+	var task *model.Task
+	for i := range tasks {
+		if tasks[i].ID == *taskID {
+			task = &tasks[i]
+		}
+	}
+	if task == nil {
+		return fmt.Errorf("task %d not found", *taskID)
+	}
+	if *force {
+		task.AnswerMode = model.AnswerMulti
+	}
+	client, err := newLLM(filepath.Join(*dir, "budget.json"))
+	if err != nil {
+		return err
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
+		return err
+	}
+	synth := &checker.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "checkers"), Logf: log.Printf}
+	if *fresh {
+		if err := os.Remove(synth.Path(task.ID)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	path, err := synth.Ensure(ctx, *task)
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		log.Printf("task %d has answer mode %q, no checker needed (use -force to synthesise anyway)", task.ID, task.AnswerMode)
+		return nil
+	}
+	fmt.Println(path)
 	return nil
 }
 
@@ -347,13 +439,75 @@ func cmdReport(args []string) error {
 		m := byTask[id]
 		total += len(m)
 		fmt.Printf("task %2d: %d/5 proven", id, len(m))
-		for name, c := range m {
-			fmt.Printf("  %s %s(margin %.2f)", name, c.Evidence.TargetVerdict, c.Evidence.Margin)
+		names := make([]string, 0, len(m))
+		for name := range m {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			c := m[name]
+			fmt.Printf("  %s %s/%s", name, c.Evidence.TargetVerdict, c.Strategy)
+			if c.Evidence.TargetVerdict == model.VerdictTL {
+				fmt.Printf("(x%.1f)", c.Evidence.Margin)
+			}
 		}
 		fmt.Println()
 	}
-	fmt.Printf("total %d/50\n", total)
+	fmt.Printf("total %d/50\n\n", total)
+
+	// Contribution of each strategy and each diagnosed bug class, plus the
+	// cost of a proof. These are the numbers the error analysis is built on.
+	byStrategy := map[string]int{}
+	byClass := map[string]int{}
+	missedByClass := map[string]int{}
+	var tokIn, tokOut, elapsed int64
+	var proofs int
+	for id := 1; id <= 10; id++ {
+		for _, c := range byTask[id] {
+			byStrategy[c.Strategy]++
+			byClass[c.BugClass]++
+			tokIn += int64(c.TokensIn)
+			tokOut += int64(c.TokensOut)
+			elapsed += c.ElapsedMS
+			proofs++
+		}
+		all, _ := st.LoadAll(id)
+		for _, c := range all {
+			if !c.Accepted && c.Strategy == "none" {
+				if _, proven := byTask[id][c.Target]; !proven {
+					missedByClass[c.BugClass]++
+				}
+			}
+		}
+	}
+	fmt.Println("proofs by strategy:")
+	for _, k := range sortedKeys(byStrategy) {
+		fmt.Printf("  %-22s %d\n", k, byStrategy[k])
+	}
+	fmt.Println("proofs by diagnosed bug class:")
+	for _, k := range sortedKeys(byClass) {
+		fmt.Printf("  %-22s %d\n", k, byClass[k])
+	}
+	if len(missedByClass) > 0 {
+		fmt.Println("misses by diagnosed bug class:")
+		for _, k := range sortedKeys(missedByClass) {
+			fmt.Printf("  %-22s %d\n", k, missedByClass[k])
+		}
+	}
+	if proofs > 0 {
+		fmt.Printf("cost per proof: %d in / %d out tokens, %.0fs wall (pairs with recorded usage)\n",
+			tokIn/int64(proofs), tokOut/int64(proofs), float64(elapsed)/1000/float64(proofs))
+	}
 	return nil
+}
+
+func sortedKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func cmdExport(args []string) error {

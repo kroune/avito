@@ -14,6 +14,7 @@ import (
 
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
+	"hackagent/internal/prompts"
 	"hackagent/internal/runner"
 	"hackagent/internal/store"
 	"hackagent/internal/verify"
@@ -85,12 +86,39 @@ func newOptions(t *testing.T, srvURL string, run *scriptRunner, dir string) *Opt
 		Gate:          gate,
 		Store:         st,
 		LLM:           client,
+		NoTriage:      true,
 		MaxSeeds:      2,
 		Rounds:        1,
 		MaxStrategies: 1,
 		PairBudget:    60 * time.Second,
 		GenTimeout:    20 * time.Second,
 		Logf:          t.Logf,
+	}
+}
+
+func TestRunPairRecordsTriage(t *testing.T) {
+	dir := t.TempDir()
+	triage := `{"bug_class":"complexity","hypothesis":"quadratic loop","strategies":["gen_tl_worstcase"],"confidence":"high"}`
+	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1, 2)\\n\"}}\n```"
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"gen.py\"}}\n```"
+	srv, calls := scriptedLLM(t, []string{triage, write, finish})
+	task := testTask()
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictTL, CPUms: 6000},
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+	opts.NoTriage = false
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if !res.Found || res.Strategy != "gen_tl_worstcase" {
+		t.Fatalf("triage order was not followed: %+v", res)
+	}
+	if got := atomic.LoadInt64(calls); got != 3 {
+		t.Fatalf("model calls %d, want 3 (triage + write + finish)", got)
+	}
+	best, _ := opts.Store.Best(1, "1-1")
+	if best.BugClass != "complexity" || best.Hypothesis != "quadratic loop" {
+		t.Fatalf("record lacks the triage rationale: %+v", best)
 	}
 }
 
@@ -188,7 +216,7 @@ func TestHasLoops(t *testing.T) {
 }
 
 func TestPlanStrategiesStartsWithCheapFamilies(t *testing.T) {
-	plan := planStrategies(testTask(), testTask().Wrong[0])
+	plan := planStrategies(testTask(), testTask().Wrong[0], prompts.Triage{BugClass: "unknown"})
 	if len(plan) == 0 || plan[0].Name != "gen_families" {
 		t.Fatalf("plan %v", plan)
 	}
@@ -198,5 +226,38 @@ func TestPlanStrategiesStartsWithCheapFamilies(t *testing.T) {
 	}
 	if !names["gen_tl_worstcase"] {
 		t.Fatal("a superlinear target must get a timeout strategy in the plan")
+	}
+}
+
+func TestPlanFollowsTriage(t *testing.T) {
+	tr := prompts.Triage{BugClass: "complexity", Strategies: []string{"gen_tl_worstcase", "bogus_name"}}
+	plan := planStrategies(testTask(), testTask().Wrong[0], tr)
+	if plan[0].Name != "gen_tl_worstcase" {
+		t.Fatalf("triage order ignored: %s", planNames(plan))
+	}
+	for _, s := range plan {
+		if s.Name == "bogus_name" {
+			t.Fatal("unknown strategy names must be dropped")
+		}
+	}
+	seen := map[string]int{}
+	for _, s := range plan {
+		seen[s.Name]++
+		if seen[s.Name] > 1 {
+			t.Fatalf("strategy %s planned twice", s.Name)
+		}
+	}
+}
+
+func TestParseTriage(t *testing.T) {
+	tr, ok := parseTriage("Sure.\n{\"bug_class\":\"overflow\",\"hypothesis\":\"int32 sum\",\"strategies\":[\"gen_extremes\",\"nope\"],\"confidence\":\"high\"}\n")
+	if !ok || tr.BugClass != "overflow" || len(tr.Strategies) != 1 || tr.Strategies[0] != "gen_extremes" {
+		t.Fatalf("parsed %+v ok=%v", tr, ok)
+	}
+	if tr, ok := parseTriage("{\"bug_class\":\"made_up\"}"); !ok || tr.BugClass != "unknown" {
+		t.Fatalf("unknown class must normalise: %+v", tr)
+	}
+	if _, ok := parseTriage("no json here"); ok {
+		t.Fatal("garbage must not parse")
 	}
 }

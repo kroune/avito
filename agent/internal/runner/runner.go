@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"hackagent/internal/agent"
 	"hackagent/internal/model"
 )
 
@@ -160,7 +161,11 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 	if tlms <= 0 {
 		tlms = 2000
 	}
-	wall := time.Duration(tlms+l.CPUPaddingMS) * time.Millisecond
+	// The wall clock is generous on purpose: a timeout is proven by the CPU
+	// time a solution needs, so the process must be allowed to run well past
+	// the threshold for the margin to be measurable at all.
+	wallMS := tlms*5/2 + l.CPUPaddingMS
+	wall := time.Duration(wallMS) * time.Millisecond
 	runCtx, cancel := context.WithTimeout(ctx, wall)
 	defer cancel()
 
@@ -193,6 +198,7 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 	stdout.limit, stderr.limit = maxOut, 16<<10
 
 	cmd := exec.CommandContext(runCtx, name, args...)
+	agent.IsolateProcess(cmd)
 	cmd.Stdin = in
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -212,18 +218,13 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 		res.CPUms = cmd.ProcessState.UserTime().Milliseconds() + cmd.ProcessState.SystemTime().Milliseconds()
 		res.ExitCode = cmd.ProcessState.ExitCode()
 	}
-	if cmd.Process != nil && cmd.ProcessState != nil && !cmd.ProcessState.Success() {
-		if sig := cmd.ProcessState.String(); strings.Contains(sig, "signal: killed") {
-			res.CPUms = int64(tlms)
-		}
-	}
 
 	switch {
 	case runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil:
-		// The wall clock ran out before the process exited.
-		if res.CPUms < int64(tlms) {
-			res.CPUms = int64(tlms)
-		}
+		// The wall clock ran out before the process exited. The measured CPU
+		// time is kept as is: when it is below the threshold the gate will see a
+		// margin under one and refuse the candidate, which is the right answer
+		// for a process that was starved rather than busy.
 		res.Verdict = model.VerdictTL
 	case res.CPUms >= int64(tlms):
 		res.Verdict = model.VerdictTL
