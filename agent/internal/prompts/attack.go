@@ -1,0 +1,100 @@
+package prompts
+
+import (
+	"fmt"
+	"strings"
+
+	"hackagent/internal/model"
+)
+
+// Attack returns the first user message for one unit of work: one task, one
+// wrong solution, one chosen strategy. Only that strategy is described, never
+// the whole catalog.
+func Attack(t model.Task, target model.Solution, s Strategy) string {
+	timeMS, tlMS, memMB, maxIn := limitsOr(t.Limits)
+
+	var b strings.Builder
+	b.Grow(4096 + len(t.Statement) + len(target.Source))
+
+	fmt.Fprintf(&b, "# Countertest request\n\n")
+	fmt.Fprintf(&b, "Problem %d: %s\n\n", t.ID, orDash(t.Title))
+	fmt.Fprintf(&b, "Target solution: %s, written in %s. This is the file that must fail on your input.\n\n",
+		orDash(target.Name), langLabel(target.Lang))
+
+	b.WriteString("## Limits\n")
+	fmt.Fprintf(&b, "- Intended time limit: %d ms of CPU.\n", timeMS)
+	fmt.Fprintf(&b, "- Judge kill threshold: %d ms of CPU. A target run past this is a time-limit hit.\n", tlMS)
+	fmt.Fprintf(&b, "- Memory limit: %d MiB.\n", memMB)
+	if maxIn > 0 {
+		fmt.Fprintf(&b, "- Maximum input file size: %d bytes.\n", maxIn)
+	} else {
+		b.WriteString("- Maximum input file size: not stated, keep it well under 16 MiB.\n")
+	}
+	b.WriteString("\n")
+
+	b.WriteString(answerModeNote(t.AnswerMode))
+	b.WriteString("\n")
+
+	b.WriteString("## Statement\n\n")
+	b.WriteString(truncate(orDash(t.Statement), MaxDocBytes))
+	b.WriteString("\n\n")
+
+	if len(t.Samples) > 0 {
+		b.WriteString("## Published samples\n\n")
+		for i, sm := range t.Samples {
+			fmt.Fprintf(&b, "Sample %d input:\n", i+1)
+			b.WriteString(fence("text", truncate(sm.Input, maxSampleBytes)))
+			b.WriteString("\n\n")
+			fmt.Fprintf(&b, "Sample %d output:\n", i+1)
+			b.WriteString(fence("text", truncate(sm.Output, maxSampleBytes)))
+			b.WriteString("\n\n")
+		}
+	}
+
+	b.WriteString("## Canonical input format\n")
+	b.WriteString("- ASCII only. Exactly one newline after the last token, no trailing blank line.\n")
+	b.WriteString("- One space between numbers that share a line. No leading or trailing spaces, no tabs, no aligned columns, no empty lines.\n")
+	b.WriteString("- One number per line where the format says one per line.\n")
+	b.WriteString("- Decimal integers without leading zeros and without a plus sign; negatives with a single minus.\n")
+	b.WriteString("- Every size and index inside the statement's constraints. Nothing after the last required token.\n\n")
+
+	b.WriteString("## Target solution source\n\n")
+	b.WriteString(fence(fenceLang(target.Lang), truncate(target.Source, MaxDocBytes)))
+	b.WriteString("\n\n")
+
+	b.WriteString("## Strategy\n\n")
+	fmt.Fprintf(&b, "Name: %s\n", s.Name)
+	fmt.Fprintf(&b, "Title: %s\n", s.Title)
+	fmt.Fprintf(&b, "Artifact kind: %s\n\n", s.Kind)
+	if s.WhenToUse != "" {
+		fmt.Fprintf(&b, "When to use it: %s\n\n", s.WhenToUse)
+	}
+	b.WriteString(s.Instructions)
+	b.WriteString("\n\n## Before you answer\n")
+	b.WriteString("- Re-read the target and point at the line or the assumption your input exploits. If you cannot, say so and pick the next hypothesis instead of spraying random data.\n")
+	b.WriteString("- Read your own input back and check every count, every index range and every promise the statement makes. The judge's validator is hidden, so a malformed file is discarded no matter how clever the idea was.\n")
+	b.WriteString("- The reference solution must stay inside the limits too. A case the correct solution cannot survive is worthless.\n\n")
+	b.WriteString("Reply with one tool block. Call finish with the artifact name once the file is in place.\n")
+
+	return b.String()
+}
+
+// answerModeNote explains what a difference from the reference actually proves
+// for this task.
+func answerModeNote(mode model.AnswerMode) string {
+	switch mode {
+	case model.AnswerUnique:
+		return "## Answer comparison\nThe answer is unique and compared token by token with the reference solution, so any difference is a wrong answer.\n"
+	default:
+		return "## Answer comparison\nThe problem allows several correct answers, so the judge is not a plain diff against the reference: the local harness compares tokens, but a difference there is not proof by itself. Prefer a crash, a memory or time limit, or an input where you can argue the target's answer is invalid.\n"
+	}
+}
+
+// CandidateNote is a one-line summary of the strategy for logs and candidate
+// records, so callers do not re-derive the label.
+func CandidateNote(s Strategy) string {
+	if s.Title == "" {
+		return s.Name
+	}
+	return s.Name + ": " + s.Title
+}

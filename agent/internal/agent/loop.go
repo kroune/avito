@@ -1,0 +1,297 @@
+// Package agent runs the "LLM with an environment" loop: a chat model that can
+// read and write files and run shell commands inside a scratch directory.
+//
+// The protocol is deliberately text based instead of native function calling,
+// because the contest proxy may not expose tool calls for the hosted model, and
+// the same loop must work against any OpenAI-compatible endpoint.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"hackagent/internal/llm"
+)
+
+// Tool is one callable capability handed to the model.
+type Tool struct {
+	Name string
+	Desc string
+	Run  func(ctx context.Context, args map[string]any) (string, error)
+}
+
+// Loop is the reusable configuration of an agent.
+type Loop struct {
+	LLM            *llm.Client
+	Tools          []Tool
+	MaxTurns       int           // tool turns per Step, default 10
+	MaxWall        time.Duration // wall clock per Step, default 6 minutes
+	MaxResultChars int           // truncation of tool output, default 6000
+	Log            func(format string, args ...any)
+	// Hook receives every message of the conversation, which is how a run stays
+	// auditable after the fact.
+	Hook func(role, content string)
+}
+
+// Event is the outcome of one Step.
+type Event struct {
+	Finished bool
+	Notes    string
+	Artifact string
+	Err      string
+	Turns    int
+	Usage    llm.Usage
+}
+
+// Session is one conversation with the model, kept across verification rounds.
+type Session struct {
+	l    *Loop
+	msgs []llm.Message
+}
+
+// NewSession starts a conversation with a system prompt and a first user turn.
+func NewSession(l *Loop, system, first string) *Session {
+	if l.MaxTurns <= 0 {
+		l.MaxTurns = 10
+	}
+	if l.MaxWall <= 0 {
+		l.MaxWall = 6 * time.Minute
+	}
+	if l.MaxResultChars <= 0 {
+		l.MaxResultChars = 6000
+	}
+	s := &Session{
+		l: l,
+		msgs: []llm.Message{
+			{Role: "system", Content: system},
+			{Role: "user", Content: first},
+		},
+	}
+	l.hook("system", system)
+	l.hook("user", first)
+	return s
+}
+
+// Messages exposes the transcript for logging.
+func (s *Session) Messages() []llm.Message { return s.msgs }
+
+// Continue appends a harness message (verification feedback) and lets the model
+// work again.
+func (s *Session) Continue(ctx context.Context, msg string) (Event, error) {
+	s.msgs = append(s.msgs, llm.Message{Role: "user", Content: msg})
+	return s.Step(ctx)
+}
+
+// Step runs model turns until the model calls finish or a cap is hit.
+func (s *Session) Step(ctx context.Context) (Event, error) {
+	deadline := time.Now().Add(s.l.MaxWall)
+	var ev Event
+	for turn := 0; turn < s.l.MaxTurns; turn++ {
+		if ctx.Err() != nil {
+			return ev, ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return ev, fmt.Errorf("agent: wall clock exhausted after %d turns", turn)
+		}
+		resp, err := s.l.LLM.Complete(ctx, s.msgs)
+		if err != nil {
+			return ev, err
+		}
+		ev.Turns += turn + 1
+		ev.Usage.InputTokens += resp.Usage.InputTokens
+		ev.Usage.OutputTokens += resp.Usage.OutputTokens
+		s.msgs = append(s.msgs, llm.Message{Role: "assistant", Content: resp.Content})
+		s.l.hook("assistant", resp.Content)
+		s.logf("assistant turn %d: %d bytes out", turn, len(resp.Content))
+
+		calls, ok := parseCalls(resp.Content)
+		if !ok {
+			s.msgs = append(s.msgs, llm.Message{Role: "user", Content: hintMissingBlock()})
+			continue
+		}
+		var results []string
+		for _, c := range calls {
+			if c.Tool == "finish" {
+				ev.Finished = true
+				ev.Notes = str(c.Args["notes"])
+				ev.Artifact = str(c.Args["artifact"])
+				return ev, nil
+			}
+			out, err := s.exec(ctx, c)
+			if err != nil {
+				out = "error: " + err.Error()
+			}
+			results = append(results, fmt.Sprintf("[%s] %s", c.Tool, truncate(out, s.l.MaxResultChars)))
+		}
+		rendered := renderResults(results)
+		s.msgs = append(s.msgs, llm.Message{Role: "user", Content: rendered})
+		s.l.hook("result", rendered)
+	}
+	ev.Err = "turn cap reached"
+	return ev, nil
+}
+
+func (s *Session) exec(ctx context.Context, c Call) (string, error) {
+	for _, t := range s.l.Tools {
+		if t.Name == c.Tool {
+			if t.Run == nil {
+				return "", errors.New("tool is not callable")
+			}
+			return t.Run(ctx, c.Args)
+		}
+	}
+	return "", fmt.Errorf("unknown tool %q", c.Tool)
+}
+
+func (l *Loop) hook(role, content string) {
+	if l != nil && l.Hook != nil {
+		l.Hook(role, content)
+	}
+}
+
+func (s *Session) logf(format string, args ...any) {
+	if s.l.Log != nil {
+		s.l.Log(format, args...)
+	}
+}
+
+// Call is one parsed tool call.
+type Call struct {
+	Tool string         `json:"tool"`
+	Args map[string]any `json:"args"`
+}
+
+// parseCalls extracts every ```tool fenced block from a reply. It is tolerant of
+// surrounding prose and of a trailing comma in the JSON object.
+func parseCalls(reply string) ([]Call, bool) {
+	var calls []Call
+	rest := reply
+	for {
+		i := strings.Index(rest, "```tool")
+		if i < 0 {
+			break
+		}
+		body := rest[i+len("```tool"):]
+		body = strings.TrimLeft(body, " \t\r\n")
+		j := strings.Index(body, "```")
+		if j < 0 {
+			break
+		}
+		raw := strings.TrimSpace(body[:j])
+		rest = body[j+len("```"):]
+		var c Call
+		if err := json.Unmarshal([]byte(raw), &c); err != nil {
+			var loose map[string]any
+			if err2 := json.Unmarshal([]byte(trimTrailingCommas(raw)), &loose); err2 != nil {
+				continue
+			}
+			c.Tool = str(loose["tool"])
+			if a, ok := loose["args"].(map[string]any); ok {
+				c.Args = a
+			}
+		}
+		if c.Tool == "" {
+			continue
+		}
+		if c.Args == nil {
+			c.Args = map[string]any{}
+		}
+		calls = append(calls, c)
+	}
+	return calls, len(calls) > 0
+}
+
+func trimTrailingCommas(s string) string {
+	var b strings.Builder
+	var prev rune
+	for _, r := range s {
+		if r == '}' || r == ']' {
+			out := b.String()
+			for len(out) > 0 {
+				last := rune(out[len(out)-1])
+				if last == ' ' || last == '\n' || last == '\t' || last == '\r' {
+					out = out[:len(out)-1]
+					continue
+				}
+				break
+			}
+			if strings.HasSuffix(out, ",") {
+				b.Reset()
+				b.WriteString(strings.TrimSuffix(out, ","))
+			}
+			b.WriteRune(r)
+			prev = r
+			continue
+		}
+		b.WriteRune(r)
+		prev = r
+	}
+	_ = prev
+	return b.String()
+}
+
+func renderResults(results []string) string {
+	var b strings.Builder
+	b.WriteString("Results of your tool calls:\n\n")
+	for _, r := range results {
+		b.WriteString("```result\n")
+		b.WriteString(r)
+		b.WriteString("\n```\n\n")
+	}
+	b.WriteString("Continue. Reply with one ```tool block per action.")
+	return b.String()
+}
+
+func hintMissingBlock() string {
+	return "Your reply contained no ```tool block, so nothing was executed.\n\n" +
+		"Reply with exactly one fenced block per action, for example:\n\n" +
+		"```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1)\"}}\n```\n\n" +
+		"When the artifact is ready, call finish:\n\n" +
+		"```tool\n{\"tool\":\"finish\",\"args\":{\"notes\":\"why this should work\",\"artifact\":\"gen.py\"}}\n```"
+}
+
+func str(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case json.Number:
+		return t.String()
+	case float64:
+		return fmt.Sprintf("%g", t)
+	default:
+		raw, _ := json.Marshal(t)
+		return string(raw)
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + fmt.Sprintf("\n…truncated %d bytes", len(s)-n)
+}
+
+// Guard is a mutex that serialises expensive steps when several sessions run.
+type Guard struct{ mu sync.Mutex }
+
+// Lock blocks until exclusive access is granted.
+func (g *Guard) Lock(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() { g.mu.Lock(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Unlock releases the guard.
+func (g *Guard) Unlock() { g.mu.Unlock() }

@@ -1,0 +1,469 @@
+// Command hackagent is the driver of the countertest pipeline.
+//
+// Subcommands:
+//
+//	hackagent fetch     download problems and solutions from the contest UI
+//	hackagent classify  decide per problem whether several answers are correct
+//	hackagent run       attack broken solutions and store proven countertests
+//	hackagent gate      check a single input against a single solution
+//	hackagent report    summarise what is proven so far
+//	hackagent export    write submission files
+//	hackagent env       print effective configuration
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"hackagent/internal/fetch"
+	"hackagent/internal/llm"
+	"hackagent/internal/model"
+	"hackagent/internal/pipeline"
+	"hackagent/internal/prompts"
+	"hackagent/internal/runner"
+	"hackagent/internal/store"
+	"hackagent/internal/verify"
+)
+
+func main() {
+	log.SetFlags(log.Ltime)
+	loadEnv(".env.local")
+	if c := readFile(".hack_cookie"); c != "" {
+		os.Setenv("HACK_COOKIE", c)
+	}
+	if os.Getenv("NESTOR_TOKEN") == "" {
+		os.Setenv("NESTOR_TOKEN", readToken())
+	}
+
+	if len(os.Args) < 2 {
+		usage()
+		return
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch os.Args[1] {
+	case "fetch":
+		err = cmdFetch(ctx, os.Args[2:])
+	case "classify":
+		err = cmdClassify(ctx, os.Args[2:])
+	case "run":
+		err = cmdRun(ctx, os.Args[2:])
+	case "gate":
+		err = cmdGate(ctx, os.Args[2:])
+	case "report":
+		err = cmdReport(os.Args[2:])
+	case "export":
+		err = cmdExport(os.Args[2:])
+	case "env":
+		printEnv()
+	default:
+		usage()
+	}
+	if err != nil {
+		log.Fatalf("error: %v", err)
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, `usage: hackagent <command> [flags]
+
+  fetch     download problems and solutions
+  classify  detect problems with several correct answers
+  run       attack broken solutions
+  gate      check one input file against one solution
+  report    summarise the store
+  export    write submission files
+  env       print configuration
+`)
+}
+
+func cmdFetch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
+	ids := fs.String("tasks", "", "comma separated problem ids, empty means all")
+	dir := fs.String("dir", "data", "data directory")
+	base := fs.String("base", "https://hack-contest.kroune.tech", "contest UI base url")
+	fs.Parse(args)
+
+	opts := fetch.Options{BaseURL: *base, Cookie: os.Getenv("HACK_COOKIE"), Dir: *dir}
+	if os.Getenv("HACK_COOKIE") == "" {
+		return fmt.Errorf("no session cookie: put it in .hack_cookie or HACK_COOKIE")
+	}
+	if *ids != "" {
+		all, err := fetch.LoadManifest(*dir)
+		if err != nil {
+			all = nil
+		}
+		for _, s := range strings.Split(*ids, ",") {
+			var id int
+			if _, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &id); err != nil {
+				return fmt.Errorf("bad task id %q", s)
+			}
+			t, err := fetch.One(ctx, opts, id)
+			if err != nil {
+				return err
+			}
+			all = upsert(all, t)
+			log.Printf("task %d: %s", t.ID, t.Title)
+		}
+		return writeManifest(*dir, all)
+	}
+	tasks, err := fetch.All(ctx, opts)
+	if err != nil {
+		return err
+	}
+	log.Printf("fetched %d problems", len(tasks))
+	return nil
+}
+
+func cmdClassify(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("classify", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	fs.Parse(args)
+
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	client, err := newLLM(filepath.Join(*dir, "budget.json"))
+	if err != nil {
+		return err
+	}
+	modes := map[int]string{}
+	for _, t := range tasks {
+		// The statement itself is the strongest evidence: an output format that
+		// says "any order" or "any of them" is multi no matter what a model thinks.
+		if phrase := multiAnswerPhrase(t.Statement); phrase != "" {
+			modes[t.ID] = string(model.AnswerMulti)
+			log.Printf("task %d: answer mode multi (statement says %q)", t.ID, phrase)
+			continue
+		}
+		msg := []llm.Message{
+			{Role: "system", Content: "You read competitive programming statements and decide whether the expected output is unique for every valid input. Reply in exactly two lines. Line 1: the word unique or the word multi. Line 2: when multi, quote the phrase of the output format that permits several correct outputs; when unique, write none."},
+			{Role: "user", Content: "The output is multi when the output format says that any of several outputs is accepted: elements in any order, any optimal solution, any valid sequence or table, ties broken arbitrarily. The output is unique when the statement defines one exact answer, including sentinel values such as 0 or -1 for an undetermined or contradictory case, because those values are themselves fully determined.\n\nStatement:\n" + clip(t.Statement, 8000)},
+		}
+		resp, err := client.Complete(ctx, msg)
+		if err != nil {
+			return err
+		}
+		first := strings.ToLower(strings.TrimSpace(strings.SplitN(strings.TrimSpace(resp.Content), "\n", 2)[0]))
+		mode := model.AnswerUnique
+		if strings.HasPrefix(first, "multi") {
+			mode = model.AnswerMulti
+		}
+		modes[t.ID] = string(mode)
+		log.Printf("task %d: answer mode %s (%s)", t.ID, mode, strings.ReplaceAll(strings.TrimSpace(resp.Content), "\n", " / "))
+	}
+	return writeJSON(filepath.Join(*dir, "answer-modes.json"), modes)
+}
+
+func cmdRun(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	taskIDs := fs.String("tasks", "", "comma separated problem ids")
+	solutions := fs.String("solutions", "", "comma separated solution numbers, e.g. 1,2,5")
+	workers := fs.Int("workers", 3, "pairs processed in parallel")
+	seeds := fs.Int("seeds", 40, "generator samples per verification round")
+	rounds := fs.Int("rounds", 2, "verification rounds per strategy")
+	maxStrategies := fs.Int("max-strategies", 4, "strategies tried per pair")
+	budget := fs.Duration("pair-budget", 12*time.Minute, "wall clock per pair")
+	only := fs.String("only-pending", "", "ignore pairs already proven")
+	fs.Parse(args)
+	_ = only
+
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	if modes, err := readModes(filepath.Join(*dir, "answer-modes.json")); err == nil {
+		for i := range tasks {
+			if m, ok := modes[tasks[i].ID]; ok {
+				tasks[i].AnswerMode = model.AnswerMode(m)
+			}
+		}
+	}
+
+	client, err := newLLM(filepath.Join(*dir, "budget.json"))
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	if err != nil {
+		return err
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
+		return err
+	}
+	// One serialised lane for measured timing, everything else runs in parallel.
+	local.TimingSem = make(chan struct{}, 1)
+	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4}
+	opts := &pipeline.Options{
+		WorkDir:       filepath.Join(*dir, "work"),
+		Gate:          gate,
+		Store:         st,
+		LLM:           client,
+		MaxSeeds:      *seeds,
+		Rounds:        *rounds,
+		MaxStrategies: *maxStrategies,
+		PairBudget:    *budget,
+		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
+	}
+
+	taskSel := parseIntSet(*taskIDs)
+	solSel := parseIntSet(*solutions)
+
+	type job struct {
+		t   model.Task
+		sol model.Solution
+	}
+	var jobs []job
+	for _, t := range tasks {
+		if len(taskSel) > 0 && !taskSel[t.ID] {
+			continue
+		}
+		gate.MaxInputBytes = t.Limits.MaxInputB
+		for _, sol := range t.Wrong {
+			if len(solSel) > 0 && !solSel[solutionNumber(t.ID, sol.Name)] {
+				continue
+			}
+			jobs = append(jobs, job{t: t, sol: sol})
+		}
+	}
+	if len(jobs) == 0 {
+		return fmt.Errorf("no pairs selected")
+	}
+	log.Printf("running %d pairs with %d workers, model %s", len(jobs), *workers, client.Model())
+
+	sem := make(chan struct{}, *workers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	found, failed := 0, 0
+	for _, j := range jobs {
+		wg.Add(1)
+		go func(j job) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			res := pipeline.RunPair(ctx, opts, j.t, j.sol)
+			mu.Lock()
+			defer mu.Unlock()
+			if res.Found {
+				found++
+			} else {
+				failed++
+			}
+			if res.Err != nil {
+				log.Printf("[%d-%s] stopped: %v", res.TaskID, res.Target, res.Err)
+			}
+			log.Printf("progress: proven %d, not proven %d of %d", found, failed, len(jobs))
+		}(j)
+	}
+	wg.Wait()
+
+	// Gate is not safe to share mutable limits across goroutines in general;
+	// setting it once per run is fine because every task in this contest has the
+	// same limits.
+	log.Printf("done: proven %d, not proven %d", found, failed)
+	return nil
+}
+
+func cmdGate(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("gate", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	taskID := fs.Int("task", 1, "problem id")
+	solution := fs.String("solution", "1-1", "solution name, e.g. 1-1")
+	input := fs.String("input", "", "input file to check")
+	fs.Parse(args)
+	if *input == "" {
+		return fmt.Errorf("--input is required")
+	}
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	var task *model.Task
+	for i := range tasks {
+		if tasks[i].ID == *taskID {
+			task = &tasks[i]
+		}
+	}
+	if task == nil {
+		return fmt.Errorf("task %d not found", *taskID)
+	}
+	var target *model.Solution
+	for i := range task.Wrong {
+		if task.Wrong[i].Name == *solution {
+			target = &task.Wrong[i]
+		}
+	}
+	if target == nil {
+		return fmt.Errorf("solution %s not found", *solution)
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
+	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB}
+	res, err := gate.Check(ctx, *task, *target, *input, "manual", filepath.Join(*dir, "tmp"))
+	if err != nil {
+		return err
+	}
+	log.Printf("accepted=%v reason=%q evidence=%+v notes=%s", res.Accepted, res.Reason, res.Candidate.Evidence, res.Candidate.Notes)
+	return nil
+}
+
+func cmdReport(args []string) error {
+	fs := flag.NewFlagSet("report", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	fs.Parse(args)
+	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	if err != nil {
+		return err
+	}
+	acc, err := st.Accepted()
+	if err != nil {
+		return err
+	}
+	byTask := map[int]map[string]model.Candidate{}
+	for _, c := range acc {
+		if byTask[c.TaskID] == nil {
+			byTask[c.TaskID] = map[string]model.Candidate{}
+		}
+		if cur, ok := byTask[c.TaskID][c.Target]; !ok || c.Score > cur.Score {
+			byTask[c.TaskID][c.Target] = c
+		}
+	}
+	total := 0
+	for id := 1; id <= 10; id++ {
+		m := byTask[id]
+		total += len(m)
+		fmt.Printf("task %2d: %d/5 proven", id, len(m))
+		for name, c := range m {
+			fmt.Printf("  %s %s(margin %.2f)", name, c.Evidence.TargetVerdict, c.Evidence.Margin)
+		}
+		fmt.Println()
+	}
+	fmt.Printf("total %d/50\n", total)
+	return nil
+}
+
+func cmdExport(args []string) error {
+	fs := flag.NewFlagSet("export", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	out := fs.String("out", "submit", "output directory")
+	fs.Parse(args)
+	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	if err != nil {
+		return err
+	}
+	files, err := st.Export(*out)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		fmt.Println(f)
+	}
+	return nil
+}
+
+func printEnv() {
+	cfg := llm.FromEnv()
+	b := llm.BudgetFromEnv()
+	fmt.Printf("model profile : %s\n", cfg.Name)
+	fmt.Printf("base url      : %s\n", cfg.BaseURL)
+	fmt.Printf("model         : %s\n", cfg.Model)
+	fmt.Printf("api key set   : %v\n", cfg.APIKey != "")
+	fmt.Printf("cookie set    : %v\n", os.Getenv("HACK_COOKIE") != "")
+	in, out := b.Remaining()
+	fmt.Printf("stage budget  : in %d, out %d\n", in, out)
+	fmt.Printf("strategies    : %d\n", len(prompts.Strategies()))
+}
+
+func newLLM(budgetPath string) (*llm.Client, error) {
+	cfg := llm.FromEnv()
+	if cfg.APIKey == "" {
+		return nil, fmt.Errorf("no api key for profile %s", cfg.Name)
+	}
+	b := llm.BudgetFromEnv()
+	b.Path = budgetPath
+	if err := b.Open(); err != nil {
+		return nil, err
+	}
+	return llm.New(cfg, b), nil
+}
+
+func solutionNumber(taskID int, name string) int {
+	prefix := fmt.Sprintf("%d-", taskID)
+	n := 0
+	if _, err := fmt.Sscanf(strings.TrimPrefix(name, prefix), "%d", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func parseIntSet(s string) map[int]bool {
+	out := map[int]bool{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(part, "%d", &n); err == nil {
+			out[n] = true
+		}
+	}
+	return out
+}
+
+func loadEnv(path string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	for _, ln := range strings.Split(string(raw), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(ln, "=")
+		if !ok {
+			continue
+		}
+		if os.Getenv(k) == "" {
+			os.Setenv(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+}
+
+func readFile(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func readToken() string {
+	out, err := runCmd("python3", os.Getenv("HOME")+"/.pi/bin/nessy-token.py")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}

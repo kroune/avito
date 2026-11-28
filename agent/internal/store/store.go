@@ -1,0 +1,192 @@
+// Package store keeps every accepted and rejected candidate as an append-only
+// record, and exports the final submission files.
+//
+// The record is the deliverable: with a single attempt per pair on the final
+// stage, the choice at the end is made from these records alone, long after the
+// agent session that produced them is gone.
+package store
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"hackagent/internal/model"
+)
+
+// Store writes JSONL records under one directory.
+type Store struct {
+	Dir string
+	seen map[string]bool
+}
+
+// Open prepares the directory and indexes already known inputs.
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	s := &Store{Dir: dir, seen: map[string]bool{}}
+	all, err := s.Accepted()
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range all {
+		s.seen[key(c.TaskID, c.Target, c.InputSHA)] = true
+	}
+	return s, nil
+}
+
+// Seen reports whether this exact input was already evaluated for the pair.
+func (s *Store) Seen(taskID int, target, sha string) bool {
+	return s.seen[key(taskID, target, sha)]
+}
+
+// MarkSeen records an input hash without adding a candidate record.
+func (s *Store) MarkSeen(taskID int, target, sha string) { s.seen[key(taskID, target, sha)] = true }
+
+// Append writes one candidate.
+func (s *Store) Append(c model.Candidate) error {
+	path := filepath.Join(s.Dir, fmt.Sprintf("%d.jsonl", c.TaskID))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		return err
+	}
+	s.seen[key(c.TaskID, c.Target, c.InputSHA)] = true
+	return nil
+}
+
+// LoadAll returns every record of one task.
+func (s *Store) LoadAll(taskID int) ([]model.Candidate, error) {
+	path := filepath.Join(s.Dir, fmt.Sprintf("%d.jsonl", taskID))
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	var out []model.Candidate
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 1<<20), 8<<20)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var c model.Candidate
+		if err := json.Unmarshal(line, &c); err != nil {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, sc.Err()
+}
+
+// Accepted returns every accepted candidate across all tasks.
+func (s *Store) Accepted() ([]model.Candidate, error) {
+	entries, err := os.ReadDir(s.Dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []model.Candidate
+	for _, e := range entries {
+		if e.IsDir() || filepath.Ext(e.Name()) != ".jsonl" {
+			continue
+		}
+		var id int
+		if _, err := fmt.Sscanf(e.Name(), "%d.jsonl", &id); err != nil {
+			continue
+		}
+		cs, err := s.LoadAll(id)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cs {
+			if c.Accepted {
+				out = append(out, c)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TaskID != out[j].TaskID {
+			return out[i].TaskID < out[j].TaskID
+		}
+		return out[i].Score > out[j].Score
+	})
+	return out, nil
+}
+
+// Best returns the highest scoring accepted candidate for one pair.
+func (s *Store) Best(taskID int, target string) (model.Candidate, bool) {
+	cs, err := s.LoadAll(taskID)
+	if err != nil {
+		return model.Candidate{}, false
+	}
+	var best model.Candidate
+	found := false
+	for _, c := range cs {
+		if !c.Accepted || c.Target != target {
+			continue
+		}
+		if !found || c.Score > best.Score {
+			best, found = c, true
+		}
+	}
+	return best, found
+}
+
+// Export writes the selection as contest submission files, named
+// "<task>-<solution>.in", into dir.
+func (s *Store) Export(dir string) ([]string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	all, err := s.Accepted()
+	if err != nil {
+		return nil, err
+	}
+	best := map[string]model.Candidate{}
+	for _, c := range all {
+		k := fmt.Sprintf("%d-%s", c.TaskID, trimPrefix(c.Target, fmt.Sprintf("%d-", c.TaskID)))
+		if cur, ok := best[k]; !ok || c.Score > cur.Score {
+			best[k] = c
+		}
+	}
+	var written []string
+	for name, c := range best {
+		raw, err := os.ReadFile(c.InputPath)
+		if err != nil {
+			return written, err
+		}
+		path := filepath.Join(dir, name+".in")
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			return written, err
+		}
+		written = append(written, path)
+	}
+	sort.Strings(written)
+	return written, nil
+}
+
+func key(taskID int, target, sha string) string {
+	return fmt.Sprintf("%d|%s|%s", taskID, target, sha)
+}
+
+func trimPrefix(s, prefix string) string {
+	if len(s) >= len(prefix) && s[:len(prefix)] == prefix {
+		return s[len(prefix):]
+	}
+	return s
+}

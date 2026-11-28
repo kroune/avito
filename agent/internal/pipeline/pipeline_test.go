@@ -1,0 +1,202 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"hackagent/internal/llm"
+	"hackagent/internal/model"
+	"hackagent/internal/runner"
+	"hackagent/internal/store"
+	"hackagent/internal/verify"
+)
+
+// scriptedLLM answers the chat endpoint with a fixed list of assistant replies
+// and repeats the last one when the list is exhausted.
+func scriptedLLM(t *testing.T, replies []string) (*httptest.Server, *int64) {
+	t.Helper()
+	var calls int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		n := atomic.AddInt64(&calls, 1) - 1
+		if n >= int64(len(replies)) {
+			n = int64(len(replies) - 1)
+		}
+		resp := map[string]any{
+			"model":   "stub",
+			"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": replies[n]}}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 20},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &calls
+}
+
+type scriptRunner struct {
+	byName map[string]model.RunResult
+}
+
+func (s *scriptRunner) Prepare(context.Context, model.Solution) error { return nil }
+func (s *scriptRunner) Name() string                                  { return "stub" }
+func (s *scriptRunner) Run(_ context.Context, spec runner.Spec) (model.RunResult, error) {
+	if r, ok := s.byName[spec.Sol.Name]; ok {
+		return r, nil
+	}
+	return model.RunResult{Verdict: model.VerdictOK}, nil
+}
+
+func testTask() model.Task {
+	return model.Task{
+		ID:         1,
+		Title:      "Скорая помощь",
+		Statement:  "Given five integers, print the entrance and the floor.",
+		Limits:     model.Limits{TimeMS: 2000, TLMS: 4000, MemoryMB: 256},
+		AnswerMode: model.AnswerUnique,
+		Correct:    model.Solution{Name: "1-correct", Lang: "py", Source: "print(1)"},
+		Wrong: []model.Solution{{
+			Name:   "1-1",
+			Lang:   "py",
+			Source: "a,b=map(int,input().split())\nfor i in range(b):\n  for j in range(b):\n    pass\n",
+		}},
+	}
+}
+
+func newOptions(t *testing.T, srvURL string, run *scriptRunner, dir string) *Options {
+	t.Helper()
+	st, err := store.Open(filepath.Join(dir, "breakers"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := llm.New(llm.Config{BaseURL: srvURL, Model: "stub", MaxTokens: 1000},
+		&llm.Budget{InPerHour: 1 << 20, OutPerHour: 1 << 20, InTotal: 1 << 20, OutTotal: 1 << 20})
+	gate := &verify.Gate{Runner: run, Repeats: 1, MinMargin: 1.4}
+	return &Options{
+		WorkDir:       filepath.Join(dir, "work"),
+		Gate:          gate,
+		Store:         st,
+		LLM:           client,
+		MaxSeeds:      2,
+		Rounds:        1,
+		MaxStrategies: 1,
+		PairBudget:    60 * time.Second,
+		GenTimeout:    20 * time.Second,
+		Logf:          t.Logf,
+	}
+}
+
+func TestRunPairProvesAndStoresACandidate(t *testing.T) {
+	dir := t.TempDir()
+	write := "Here is a generator.\n```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1, 2)\\n\"}}\n```"
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"notes\":\"small case\",\"artifact\":\"gen.py\"}}\n```"
+	srv, calls := scriptedLLM(t, []string{write, finish})
+
+	task := testTask()
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictTL, CPUms: 6000},
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if !res.Found {
+		t.Fatalf("expected a proven countertest, got %+v", res)
+	}
+	if res.Strategy != "gen_families" {
+		t.Fatalf("strategy %q", res.Strategy)
+	}
+	// Two model calls: one to write the artifact, one to finish. This is the
+	// property that keeps the token budget per pair constant.
+	if got := atomic.LoadInt64(calls); got != 2 {
+		t.Fatalf("model was called %d times, want 2", got)
+	}
+
+	best, ok := opts.Store.Best(1, "1-1")
+	if !ok {
+		t.Fatal("no accepted candidate in the store")
+	}
+	if !best.Accepted || best.Evidence.TargetVerdict != model.VerdictTL {
+		t.Fatalf("stored candidate %+v", best)
+	}
+	if best.Evidence.Margin < 1.4 {
+		t.Fatalf("margin %.2f was accepted although it is below the threshold", best.Evidence.Margin)
+	}
+	if best.Strategy != "gen_families" || best.InputBytes == 0 {
+		t.Fatalf("record is missing proof fields: %+v", best)
+	}
+	raw, err := os.ReadFile(best.InputPath)
+	if err != nil {
+		t.Fatalf("winning input is not readable: %v", err)
+	}
+	if string(raw) != "1 2\n" {
+		t.Fatalf("winning input %q", string(raw))
+	}
+}
+
+func TestRunPairRejectsWhenNothingFails(t *testing.T) {
+	dir := t.TempDir()
+	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(3, 4)\\n\"}}\n```"
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"gen.py\"}}\n```"
+	srv, _ := scriptedLLM(t, []string{write, finish})
+
+	task := testTask()
+	run := &scriptRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictOK, Stdout: "1"},
+	}}
+	opts := newOptions(t, srv.URL, run, dir)
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if res.Found {
+		t.Fatal("nothing fails, so nothing may be reported as proven")
+	}
+	if _, ok := opts.Store.Best(1, "1-1"); ok {
+		t.Fatal("store must stay empty")
+	}
+}
+
+func TestRunPairSurvivesMissingArtifact(t *testing.T) {
+	dir := t.TempDir()
+	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"nothing.py\"}}\n```"
+	srv, _ := scriptedLLM(t, []string{finish})
+	task := testTask()
+	opts := newOptions(t, srv.URL, &scriptRunner{byName: map[string]model.RunResult{}}, dir)
+	res := RunPair(context.Background(), opts, task, task.Wrong[0])
+	if res.Found {
+		t.Fatal("a missing artifact cannot produce a countertest")
+	}
+}
+
+func TestHasLoops(t *testing.T) {
+	if !hasLoops("for i in range(n):\n  for j in range(n):\n    pass") {
+		t.Fatal("nested loops must look superlinear")
+	}
+	if hasLoops("print(input())") {
+		t.Fatal("straight line code is not superlinear")
+	}
+	if !hasLoops("while (x < n) { x++; }") {
+		t.Fatal("a C++ while loop must count")
+	}
+}
+
+func TestPlanStrategiesStartsWithCheapFamilies(t *testing.T) {
+	plan := planStrategies(testTask(), testTask().Wrong[0])
+	if len(plan) == 0 || plan[0].Name != "gen_families" {
+		t.Fatalf("plan %v", plan)
+	}
+	names := map[string]bool{}
+	for _, s := range plan {
+		names[s.Name] = true
+	}
+	if !names["gen_tl_worstcase"] {
+		t.Fatal("a superlinear target must get a timeout strategy in the plan")
+	}
+}

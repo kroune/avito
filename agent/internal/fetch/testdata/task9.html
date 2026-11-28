@@ -1,0 +1,84 @@
+<!doctype html><html lang="ru"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Фибоначчи возвращается · Хакатон-клуб Вышки</title><link rel="icon" href="/static/brand/club-reference.png"><link rel="stylesheet" href="/static/style.css?v=20261127-submissions-1"><link rel="stylesheet" href="/static/help.css?v=20261126-1"><script defer src="/static/contest-timer.js?v=20261127-2"></script><script defer src="/static/help.js?v=20261126-1"></script><link rel="stylesheet" href="/static/vendor/katex/katex.min.css"><script defer src="/static/vendor/katex/katex.min.js"></script><script defer src="/static/vendor/katex/auto-render.min.js"></script><script defer src="/static/statement.js"></script></head><body class="participant-ui" data-participant-workspace data-participant-state="running" data-participant-stage-id="online" data-participant-refresh-ms="48484498">
+
+<header class="site-header">
+<div class="header-brand"><a class="brand" href="/" aria-label="Хакатон-клуб Вышки — кабинет"><span class="logo-window club-wordmark"><img src="/static/brand/club-reference.png" width="1602" height="398" alt="Хакатон-клуб Вышки"></span></a><div class="partner">ФКН ВШЭ <b>×</b> Avito Start</div></div>
+
+<div class="contest-timer" data-contest-timer data-remaining-ms="48484498" data-phase="running" data-stage-id="online">
+<span class="contest-timer-label" data-timer-label>До окончания этапа</span>
+<span class="contest-timer-value" data-timer-value role="timer" aria-label="Оставшееся время">—</span>
+</div>
+
+<nav aria-label="Навигация участника">
+<a href="/" >Кабинет</a>
+<a href="/tasks" data-participant-active aria-current="page">Задачи</a>
+
+<a href="/leaderboard" >Лидерборд</a>
+<a href="/links" >Полезные ссылки</a>
+<form action="/logout" method="post"><input type="hidden" name="csrf" value="REDACTED"><button class="text">Выйти</button></form>
+</nav></header>
+
+<main>
+
+<div data-participant-active>
+
+<a href="/tasks">← К задачам</a>
+<div class="problem-layout">
+<article class="card problem-paper">
+<div class="problem-heading"><p class="eyebrow">ЗАДАЧА 9</p><h1>Фибоначчи возвращается</h1><div class="problem-limits"><span>Время — 2 с CPU</span><span>Порог TL — 4 с CPU</span><span>Память: 256 МиБ</span><span>Ввод: стандартный ввод</span><span>Вывод: стандартный вывод</span></div></div>
+<div class="statement"><p>Вам дается последовательность чисел. Для каждого числа определите, является ли оно числом Фибоначчи.</p>
+<p>Напомним, что числа Фибоначчи определяются так:</p>
+<p>$$\begin{aligned}f_0 = f_1 &amp;= 1, \\ f_n &amp;= f_{n-1} + f_{n-2}.\end{aligned}$$</p>
+<h2>Формат ввода</h2>
+<p>Первая строка содержит одно число $N$ $(1 \le N \le 10^6)$ — количество запросов.</p>
+<p>Следующие $N$ строк содержат по одному целому числу. При этом соблюдаются следующие ограничения:</p>
+<ol>
+<li>
+<p>Размер каждого числа не превосходит 5000 цифр в десятичном представлении.</p>
+</li>
+<li>
+<p>Размер входа не превышает 1 Мб.</p>
+</li>
+</ol>
+<h2>Формат вывода</h2>
+<p>Для каждого числа, данного во входном файле, выведите <code>Yes</code>, если оно является числом Фибоначчи, и <code>No</code> в противном случае.</p>
+<h3>Пример</h3>
+<p><strong>Ввод</strong></p>
+<pre><code>8
+1
+2
+3
+4
+5
+6
+7
+8
+</code></pre>
+<p><strong>Вывод</strong></p>
+<pre><code>Yes
+Yes
+Yes
+No
+Yes
+No
+No
+Yes
+</code></pre>
+</div>
+</article>
+<aside class="problem-sidebar">
+<section class="card"><h2>Верное решение</h2><p class="small muted">Исходный код авторского решения.</p><a class="download-link" href="/materials/49">↓ 9-correct.py</a></section>
+<section class="card"><h2>Решения для взлома</h2><p class="small muted">Пять неверных решений этой задачи.</p><div class="solution-downloads"><div class="solution-source-row"><a class="download-link" href="/materials/50">↓ 9-1.py</a><a class="solution-tests-link" href="/tasks/9/tests?solution=1">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/51">↓ 9-2.py</a><a class="solution-tests-link" href="/tasks/9/tests?solution=2">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/52">↓ 9-3.py</a><a class="solution-tests-link" href="/tasks/9/tests?solution=3">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/53">↓ 9-4.py</a><a class="solution-tests-link" href="/tasks/9/tests?solution=4">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/54">↓ 9-5.py</a><a class="solution-tests-link" href="/tasks/9/tests?solution=5">Мои тесты →</a></div></div><a class="small" href="/tasks/9/tests">Все мои тесты по задаче →</a></section>
+<section class="card"><a class="button" href="/#submit">Отправить контртест ↗</a></section>
+</aside>
+</div>
+
+</div><div data-participant-boundary hidden><div class="heading"><div><h1 class="team-heading">Кабинет команды (MAKE NO MISTAKES)</h1></div></div><section class="card participant-stage-message" role="status"><h2>Этап завершён, спасибо за участие!</h2></section></div>
+
+</main><footer class="brand-footer">
+<div class="footer-partners" role="group" aria-label="Организаторы и партнёры">
+<img class="hse-logo" src="/static/brand/hse-logo.svg" width="309" height="309" alt="Национальный исследовательский университет «Высшая школа экономики»">
+<img class="fcs-logo" src="/static/brand/fcs-logo.png" width="392" height="104" alt="Факультет компьютерных наук НИУ ВШЭ">
+<span class="logo-window club-symbol"><img src="/static/brand/partners-reference.png" width="802" height="250" alt="Знак Хакатон-клуба Вышки"></span>
+<span class="logo-window avito-start-logo"><img src="/static/brand/partners-reference.png" width="802" height="250" alt="Avito Start"></span>
+</div>
+<div class="footer-meta"><span>Хак-контест ФКН ВШЭ × Avito Start · 2026</span><a href="/links">Полезные ссылки</a></div></footer><a class="help-button" href="/help" aria-label="Помощь и FAQ" title="Помощь и FAQ">?</a><script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'REDACTED',t:'REDACTED'};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a616a553683532d6',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body></html>

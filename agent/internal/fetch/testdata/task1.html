@@ -1,0 +1,86 @@
+<!doctype html><html lang="ru"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Скорая помощь · Хакатон-клуб Вышки</title><link rel="icon" href="/static/brand/club-reference.png"><link rel="stylesheet" href="/static/style.css?v=20261127-submissions-1"><link rel="stylesheet" href="/static/help.css?v=20261126-1"><script defer src="/static/contest-timer.js?v=20261127-2"></script><script defer src="/static/help.js?v=20261126-1"></script><link rel="stylesheet" href="/static/vendor/katex/katex.min.css"><script defer src="/static/vendor/katex/katex.min.js"></script><script defer src="/static/vendor/katex/auto-render.min.js"></script><script defer src="/static/statement.js"></script></head><body class="participant-ui" data-participant-workspace data-participant-state="running" data-participant-stage-id="online" data-participant-refresh-ms="48601956">
+
+<header class="site-header">
+<div class="header-brand"><a class="brand" href="/" aria-label="Хакатон-клуб Вышки — кабинет"><span class="logo-window club-wordmark"><img src="/static/brand/club-reference.png" width="1602" height="398" alt="Хакатон-клуб Вышки"></span></a><div class="partner">ФКН ВШЭ <b>×</b> Avito Start</div></div>
+
+<div class="contest-timer" data-contest-timer data-remaining-ms="48601956" data-phase="running" data-stage-id="online">
+<span class="contest-timer-label" data-timer-label>До окончания этапа</span>
+<span class="contest-timer-value" data-timer-value role="timer" aria-label="Оставшееся время">—</span>
+</div>
+
+<nav aria-label="Навигация участника">
+<a href="/" >Кабинет</a>
+<a href="/tasks" data-participant-active aria-current="page">Задачи</a>
+
+<a href="/leaderboard" >Лидерборд</a>
+<a href="/links" >Полезные ссылки</a>
+<form action="/logout" method="post"><input type="hidden" name="csrf" value="REDACTED"><button class="text">Выйти</button></form>
+</nav></header>
+
+<main>
+
+<div data-participant-active>
+
+<a href="/tasks">← К задачам</a>
+<div class="problem-layout">
+<article class="card problem-paper">
+<div class="problem-heading"><p class="eyebrow">ЗАДАЧА 1</p><h1>Скорая помощь</h1><div class="problem-limits"><span>Время — 2 с CPU</span><span>Порог TL — 4 с CPU</span><span>Память: 256 МиБ</span><span>Ввод: стандартный ввод</span><span>Вывод: стандартный вывод</span></div></div>
+<div class="statement"><h2>Описание задачи</h2>
+<p>Бригада скорой помощи выезжала по вызову в один из отдаленных районов. К сожалению, когда диспетчер получил вызов, он успел записать только адрес дома и номер квартиры $K_1$, а затем связь прервалась. Однако он вспомнил, что по этому же адресу дома некоторое время назад скорая помощь выезжала в квартиру $K_2$, которая находится в подъезде $P_2$ на этаже $N_2$.</p>
+<p>Известно, что в доме $M$ этажей и количество квартир на каждой лестничной площадке одинаково.</p>
+<p>Нужно определить номер подъезда $P_1$ и номер этажа $N_1$ квартиры $K_1$.</p>
+<h2>Формат ввода</h2>
+<p>В единственной строке заданы пять положительных целых чисел</p>
+<p>$K_1, M, K_2, P_2, N_2$.</p>
+<p>Все числа не превышают $10^6$.</p>
+<h2>Формат вывода</h2>
+<p>Выведите два числа $P_1$ и $N_1$.</p>
+<ul>
+<li>
+<p>Если входные данные не позволяют однозначно определить $P_1$ или $N_1$, вместо соответствующего числа напечатайте $0$.</p>
+</li>
+<li>
+<p>Если входные данные противоречивы, напечатайте два числа $-1$ (минус один).</p>
+</li>
+</ul>
+<h2>Примеры</h2>
+<h3>Пример 1</h3>
+<p><strong>Ввод</strong></p>
+<pre><code>89 20 41 1 11
+</code></pre>
+<p><strong>Вывод</strong></p>
+<pre><code>2 3
+</code></pre>
+<h3>Пример 2</h3>
+<p><strong>Ввод</strong></p>
+<pre><code>11 1 1 1 1
+</code></pre>
+<p><strong>Вывод</strong></p>
+<pre><code>0 1
+</code></pre>
+<h3>Пример 3</h3>
+<p><strong>Ввод</strong></p>
+<pre><code>3 2 2 2 1
+</code></pre>
+<p><strong>Вывод</strong></p>
+<pre><code>-1 -1
+</code></pre>
+</div>
+</article>
+<aside class="problem-sidebar">
+<section class="card"><h2>Верное решение</h2><p class="small muted">Исходный код авторского решения.</p><a class="download-link" href="/materials/1">↓ 1-correct.py</a></section>
+<section class="card"><h2>Решения для взлома</h2><p class="small muted">Пять неверных решений этой задачи.</p><div class="solution-downloads"><div class="solution-source-row"><a class="download-link" href="/materials/2">↓ 1-1.py</a><a class="solution-tests-link" href="/tasks/1/tests?solution=1">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/3">↓ 1-2.py</a><a class="solution-tests-link" href="/tasks/1/tests?solution=2">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/4">↓ 1-3.py</a><a class="solution-tests-link" href="/tasks/1/tests?solution=3">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/5">↓ 1-4.py</a><a class="solution-tests-link" href="/tasks/1/tests?solution=4">Мои тесты →</a></div><div class="solution-source-row"><a class="download-link" href="/materials/6">↓ 1-5.py</a><a class="solution-tests-link" href="/tasks/1/tests?solution=5">Мои тесты →</a></div></div><a class="small" href="/tasks/1/tests">Все мои тесты по задаче →</a></section>
+<section class="card"><a class="button" href="/#submit">Отправить контртест ↗</a></section>
+</aside>
+</div>
+
+</div><div data-participant-boundary hidden><div class="heading"><div><h1 class="team-heading">Кабинет команды (MAKE NO MISTAKES)</h1></div></div><section class="card participant-stage-message" role="status"><h2>Этап завершён, спасибо за участие!</h2></section></div>
+
+</main><footer class="brand-footer">
+<div class="footer-partners" role="group" aria-label="Организаторы и партнёры">
+<img class="hse-logo" src="/static/brand/hse-logo.svg" width="309" height="309" alt="Национальный исследовательский университет «Высшая школа экономики»">
+<img class="fcs-logo" src="/static/brand/fcs-logo.png" width="392" height="104" alt="Факультет компьютерных наук НИУ ВШЭ">
+<span class="logo-window club-symbol"><img src="/static/brand/partners-reference.png" width="802" height="250" alt="Знак Хакатон-клуба Вышки"></span>
+<span class="logo-window avito-start-logo"><img src="/static/brand/partners-reference.png" width="802" height="250" alt="Avito Start"></span>
+</div>
+<div class="footer-meta"><span>Хак-контест ФКН ВШЭ × Avito Start · 2026</span><a href="/links">Полезные ссылки</a></div></footer><a class="help-button" href="/help" aria-label="Помощь и FAQ" title="Помощь и FAQ">?</a><script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'REDACTED',t:'REDACTED'};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a616a2752a166386',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body></html>

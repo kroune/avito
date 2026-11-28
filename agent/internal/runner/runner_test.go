@@ -1,0 +1,134 @@
+package runner
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"hackagent/internal/model"
+)
+
+func setup(t *testing.T, name, body string) (model.Solution, string) {
+	t.Helper()
+	dir := t.TempDir()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "in.txt")
+	if err := os.WriteFile(input, []byte("2 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lang := "py"
+	if strings.HasSuffix(name, ".cpp") {
+		lang = "cpp"
+	}
+	return model.Solution{Name: "s", Lang: lang, Path: p, Source: body}, input
+}
+
+func newRunner(t *testing.T) *Local {
+	t.Helper()
+	dir := t.TempDir()
+	l := NewLocal(filepath.Join(dir, "bin"), dir)
+	l.CPUPaddingMS = 500
+	return l
+}
+
+func TestPythonOK(t *testing.T) {
+	sol, input := setup(t, "s.py", "a,b=map(int,input().split())\nprint(a+b)\n")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictOK {
+		t.Fatalf("verdict %s stderr %s", res.Verdict, res.Stderr)
+	}
+	if strings.TrimSpace(res.Stdout) != "5" {
+		t.Fatalf("stdout %q", res.Stdout)
+	}
+	if res.CPUms <= 0 {
+		t.Fatalf("cpu time was not measured: %d", res.CPUms)
+	}
+}
+
+func TestPythonRuntimeError(t *testing.T) {
+	sol, input := setup(t, "s.py", "raise SystemExit(3)\n")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictRE {
+		t.Fatalf("verdict %s want RE", res.Verdict)
+	}
+	if res.ExitCode != 3 {
+		t.Fatalf("exit code %d", res.ExitCode)
+	}
+}
+
+func TestPythonTimeout(t *testing.T) {
+	sol, input := setup(t, "s.py", "x=0\nwhile True:\n    x+=1\n")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 300, TLMS: 300}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictTL {
+		t.Fatalf("verdict %s want TL (cpu %d)", res.Verdict, res.CPUms)
+	}
+}
+
+func TestCppCompilesAndRuns(t *testing.T) {
+	src := "#include <iostream>\nint main(){int a,b;std::cin>>a>>b;std::cout<<a*b;}\n"
+	sol, input := setup(t, "s.cpp", src)
+	r := newRunner(t)
+	if err := r.Prepare(context.Background(), sol); err != nil {
+		t.Skipf("no working g++: %v", err)
+	}
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictOK || strings.TrimSpace(res.Stdout) != "6" {
+		t.Fatalf("verdict %s stdout %q stderr %s", res.Verdict, res.Stdout, res.Stderr)
+	}
+}
+
+func TestBrokenCppIsCE(t *testing.T) {
+	sol, input := setup(t, "s.cpp", "int main( { broken")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictCE {
+		t.Fatalf("verdict %s want CE", res.Verdict)
+	}
+}
+
+func TestRepeatsKeepCheapest(t *testing.T) {
+	sol, input := setup(t, "s.py", "x=0\nfor i in range(20000):\n    x+=i\nprint(x)\n")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 2000, TLMS: 4000}, Repeats: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictOK {
+		t.Fatalf("verdict %s", res.Verdict)
+	}
+}
+
+func TestCompare(t *testing.T) {
+	if v, _ := Compare("1 2\n", "1\n2\n"); v != model.VerdictOK {
+		t.Fatal("token comparison must ignore layout")
+	}
+	if v, _ := Compare("1 2", "1 3"); v != model.VerdictWA {
+		t.Fatal("different answers must be WA")
+	}
+	if v, _ := Compare("1 2", "1 2 3"); v != model.VerdictWA {
+		t.Fatal("extra tokens must be WA")
+	}
+}

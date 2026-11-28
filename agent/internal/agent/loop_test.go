@@ -1,0 +1,85 @@
+package agent
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestParseCalls(t *testing.T) {
+	cases := []struct {
+		name string
+		reply string
+		want int
+		tool string
+	}{
+		{"plain", "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"a.py\"}}\n```", 1, "write"},
+		{"with prose", "I will write it now.\n```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}\n```\nThen check.", 1, "bash"},
+		{"several", "```tool\n{\"tool\":\"write\",\"args\":{}}\n```\ntext\n```tool\n{\"tool\":\"finish\",\"args\":{}}\n```", 2, "write"},
+		{"trailing comma", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\",},}\n```", 1, "bash"},
+		{"none", "I have no idea what to do.", 0, ""},
+		{"bad json", "```tool\nnot json at all\n```", 0, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, ok := parseCalls(tc.reply)
+			if len(calls) != tc.want || ok != (tc.want > 0) {
+				t.Fatalf("got %d calls ok=%v want %d", len(calls), ok, tc.want)
+			}
+			if tc.want > 0 && calls[0].Tool != tc.tool {
+				t.Fatalf("first tool %q want %q", calls[0].Tool, tc.tool)
+			}
+		})
+	}
+}
+
+func TestWorkspaceEscapes(t *testing.T) {
+	ws, err := NewWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"../x", "/etc/passwd/../..", "a/../../b"} {
+		if _, err := ws.Resolve(p); err == nil {
+			t.Fatalf("path %q should be rejected", p)
+		}
+	}
+	if _, err := ws.Resolve("sub/dir/file.py"); err != nil {
+		t.Fatalf("regular path rejected: %v", err)
+	}
+}
+
+func TestBashAndWriteTools(t *testing.T) {
+	ws, err := NewWorkspace(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := map[string]Tool{}
+	for _, tl := range ws.Tools() {
+		tools[tl.Name] = tl
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if _, err := tools["write"].Run(ctx, map[string]any{"path": "gen.py", "content": "print(41+1)"}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := tools["bash"].Run(ctx, map[string]any{"cmd": "python3 gen.py"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "42") || !strings.Contains(out, "exit=0") {
+		t.Fatalf("bash output %q", out)
+	}
+	fail, err := tools["bash"].Run(ctx, map[string]any{"cmd": "exit 7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fail, "exit=7") {
+		t.Fatalf("non zero exit not reported: %q", fail)
+	}
+	read, err := tools["read"].Run(ctx, map[string]any{"path": "gen.py"})
+	if err != nil || !strings.Contains(read, "41+1") {
+		t.Fatalf("read returned %q err %v", read, err)
+	}
+}

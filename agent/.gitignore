@@ -1,0 +1,9 @@
+# secrets
+.hack_cookie
+.env.local
+# fetched material and run artifacts
+data/
+data-smoke/
+submit/
+# build
+/hackagent
