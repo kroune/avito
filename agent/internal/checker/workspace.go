@@ -2,12 +2,10 @@ package checker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"hackagent/internal/agent"
 	"hackagent/internal/model"
@@ -104,26 +102,6 @@ func (s *Synth) referenceOutputs(ctx context.Context, t model.Task, ws *agent.Wo
 		refs = append(refs, res.Stdout)
 	}
 	return refs, nil
-}
-
-// transcriptHook appends every message of the session to a JSONL file.
-func transcriptHook(path string) func(role, content string) {
-	return func(role, content string) {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		raw, err := json.Marshal(map[string]any{
-			"at":      time.Now().Format(time.RFC3339),
-			"role":    role,
-			"content": content,
-		})
-		if err != nil {
-			return
-		}
-		f.Write(append(raw, '\n'))
-	}
 }
 
 // harnessPy is the self-test the model can run. It must stay in step with

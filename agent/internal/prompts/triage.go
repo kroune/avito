@@ -46,6 +46,9 @@ func TriagePrompt(t model.Task, target model.Solution) []string {
 	b.WriteString(fence(fenceLang(t.Correct.Lang), truncate(t.Correct.Source, 8000)))
 	fmt.Fprintf(&b, "\n\n## Wrong solution %s (the one to break)\n\n", target.Name)
 	b.WriteString(fence(fenceLang(target.Lang), truncate(target.Source, 12000)))
+	if d := diagnosticsSection(target); d != "" {
+		b.WriteString("\n\n" + d)
+	}
 	b.WriteString("\n\n## Task\n\n")
 	b.WriteString("Compare the wrong solution with the correct one and name the defect. Then order the attack strategies by how likely each is to expose exactly that defect. Only a loop whose cost grows with the input size can be a complexity bug; a solution that is asymptotically the same as the author's cannot be timed out.\n\n")
 	b.WriteString("Strategies (use these names only):\n")

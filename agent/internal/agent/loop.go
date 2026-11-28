@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -92,6 +93,7 @@ func (s *Session) Messages() []llm.Message { return s.msgs }
 // work again.
 func (s *Session) Continue(ctx context.Context, msg string) (Event, error) {
 	s.msgs = append(s.msgs, llm.Message{Role: "user", Content: msg})
+	s.l.hook("feedback", msg)
 	return s.Step(ctx)
 }
 
@@ -126,6 +128,7 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 		calls, ok := parseCalls(resp.Content)
 		if !ok {
 			s.msgs = append(s.msgs, llm.Message{Role: "user", Content: hintMissingBlock()})
+			s.l.hook("result", hintMissingBlock())
 			continue
 		}
 		var results []string
@@ -185,20 +188,7 @@ type Call struct {
 // surrounding prose and of a trailing comma in the JSON object.
 func parseCalls(reply string) ([]Call, bool) {
 	var calls []Call
-	rest := reply
-	for {
-		i := strings.Index(rest, "```tool")
-		if i < 0 {
-			break
-		}
-		body := rest[i+len("```tool"):]
-		body = strings.TrimLeft(body, " \t\r\n")
-		j := strings.Index(body, "```")
-		if j < 0 {
-			break
-		}
-		raw := strings.TrimSpace(body[:j])
-		rest = body[j+len("```"):]
+	for _, raw := range toolBlocks(reply) {
 		var c Call
 		if err := json.Unmarshal([]byte(raw), &c); err != nil {
 			var loose map[string]any
@@ -220,6 +210,38 @@ func parseCalls(reply string) ([]Call, bool) {
 		calls = append(calls, c)
 	}
 	return calls, len(calls) > 0
+}
+
+// toolBlocks extracts the raw JSON of every tool block in a reply. The
+// protocol asks for a fenced block tagged tool; some models answer with
+// <tool>...</tool> instead, and a reply in that shape is worth exactly the
+// same, so both spellings are read in the order they appear.
+func toolBlocks(reply string) []string {
+	type opener struct{ open, close string }
+	openers := []opener{{"```tool", "```"}, {"<tool>", "</tool>"}}
+	var out []string
+	rest := reply
+	for {
+		best, bestAt := -1, -1
+		for k, o := range openers {
+			if i := strings.Index(rest, o.open); i >= 0 && (bestAt < 0 || i < bestAt) {
+				best, bestAt = k, i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		o := openers[best]
+		body := rest[bestAt+len(o.open):]
+		body = strings.TrimLeft(body, " \t\r\n")
+		j := strings.Index(body, o.close)
+		if j < 0 {
+			break
+		}
+		out = append(out, strings.TrimSpace(body[:j]))
+		rest = body[j+len(o.close):]
+	}
+	return out
 }
 
 func trimTrailingCommas(s string) string {
@@ -361,3 +383,24 @@ func (g *Guard) Lock(ctx context.Context) error {
 
 // Unlock releases the guard.
 func (g *Guard) Unlock() { g.mu.Unlock() }
+
+// TranscriptHook appends every message of a session to a JSONL file, one
+// object per line with the time, the role and the content.
+func TranscriptHook(path string) func(role, content string) {
+	return func(role, content string) {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		raw, err := json.Marshal(map[string]any{
+			"at":      time.Now().Format(time.RFC3339),
+			"role":    role,
+			"content": content,
+		})
+		if err != nil {
+			return
+		}
+		f.Write(append(raw, '\n'))
+	}
+}

@@ -111,3 +111,11 @@ func TestBashKillsGrandchildren(t *testing.T) {
 		t.Fatalf("timeout not reported: %q", out)
 	}
 }
+
+func TestParseCallsAcceptsXMLToolTags(t *testing.T) {
+	reply := "thinking\n\n<tool>\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}\n</tool>\nthen\n```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"x.py\"}}\n```"
+	calls, ok := parseCalls(reply)
+	if !ok || len(calls) != 2 || calls[0].Tool != "bash" || calls[1].Tool != "finish" {
+		t.Fatalf("got %+v ok=%v", calls, ok)
+	}
+}

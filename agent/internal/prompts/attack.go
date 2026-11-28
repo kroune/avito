@@ -61,6 +61,7 @@ func Attack(t model.Task, target model.Solution, s Strategy) string {
 	b.WriteString("## Target solution source\n\n")
 	b.WriteString(fence(fenceLang(target.Lang), truncate(target.Source, MaxDocBytes)))
 	b.WriteString("\n\n")
+	b.WriteString(diagnosticsSection(target))
 
 	b.WriteString("## Strategy\n\n")
 	fmt.Fprintf(&b, "Name: %s\n", s.Name)
@@ -97,4 +98,17 @@ func CandidateNote(s Strategy) string {
 		return s.Name
 	}
 	return s.Name + ": " + s.Title
+}
+
+// diagnosticsSection renders compiler warnings for the target when the run
+// collected them. Empty when there are none, so prompts without hints are
+// byte-identical to prompts of a run that never asked for them.
+func diagnosticsSection(target model.Solution) string {
+	d := strings.TrimSpace(target.Diagnostics)
+	if d == "" {
+		return ""
+	}
+	return "## Compiler diagnostics for the target (g++ -Wall -Wextra -Wshadow)\n\n" +
+		fence("text", truncate(d, 4000)) +
+		"\n\nThese are hints, not proof: an unused variable, a shadowed name, a signed/unsigned comparison or an uninitialised read often points straight at the bug, but the warning itself is not a countertest.\n\n"
 }

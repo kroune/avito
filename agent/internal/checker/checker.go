@@ -34,6 +34,7 @@ import (
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
+	"hackagent/internal/synth"
 )
 
 // Synth produces validated checkers with the agent loop and caches them.
@@ -42,7 +43,10 @@ type Synth struct {
 	Runner   runner.Runner // to produce reference outputs for samples when needed
 	Dir      string        // cache dir, e.g. data/checkers; file <taskID>.py
 	Logf     func(string, ...any)
-	MaxTurns int // default 10
+	MaxTurns int           // default 10
+	Arbiter  synth.Arbiter // optional second opinion after the mechanical floor
+	// LastResult is the outcome of the most recent synthesis, for reports.
+	LastResult synth.Result
 }
 
 const (
@@ -114,86 +118,52 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 	}
 
 	wsDir := filepath.Join(s.Dir, "work", strconv.Itoa(t.ID))
-	if err := os.RemoveAll(wsDir); err != nil {
-		return "", err
-	}
-	ws, err := agent.NewWorkspace(wsDir)
+	res, err := synth.Run(ctx, s.options(), t, s.Spec(), wsDir)
+	s.LastResult = res
 	if err != nil {
 		return "", err
 	}
-	if err := seedWorkspace(t, ws); err != nil {
-		return "", err
-	}
-	refs, err := s.referenceOutputs(ctx, t, ws)
+	path, err := s.install(t, res.Artifact)
 	if err != nil {
 		return "", err
 	}
-	if err := writeRefs(ws, refs); err != nil {
-		return "", err
-	}
+	s.logf("[checker %d] installed %s (attempts %d, writer %d/%d tokens, arbiter %d/%d)",
+		t.ID, path, res.Attempts, res.Usage.InputTokens, res.Usage.OutputTokens, res.Arbiter.InputTokens, res.Arbiter.OutputTokens)
+	return path, nil
+}
 
-	loop := &agent.Loop{
-		LLM:      s.LLM,
-		Tools:    ws.Tools(),
-		MaxTurns: s.MaxTurns,
-		MaxWall:  synthWall,
-		Log:      s.Logf,
-		Hook:     transcriptHook(filepath.Join(wsDir, "transcript.jsonl")),
-	}
-	sess := agent.NewSession(loop, systemPrompt(), taskPrompt(t))
-
-	s.logf("[checker %d] synthesising, model %s", t.ID, s.LLM.Model())
-	ev, err := sess.Step(ctx)
-	for round := 0; ; round++ {
-		if err != nil {
-			return "", fmt.Errorf("checker: task %d: %w", t.ID, err)
-		}
-		cand, verr := locateArtifact(ws, ev)
-		if verr == nil {
-			verr = validate(ctx, t, refs, cand)
-		}
-		if verr == nil {
-			path, err := s.install(t, cand)
-			if err != nil {
-				return "", err
+// Spec is the checker as a synthesis spec: what to seed, what to ask, how to
+// accept. State is the slice of reference outputs, one per sample.
+func (s *Synth) Spec() synth.Spec {
+	return synth.Spec{
+		Kind:     "checker",
+		Artifact: artifactName,
+		Contract: "python3 checker.py <input> <reference_output> <target_output>: exit 0 when the target output is a correct answer for that input, exit 1 when it is not (first stdout line is the reason), exit 2 on an internal error, including an input the checker cannot parse. The reference output is the author's answer and only a hint for values the statement fixes; any other output the statement accepts is correct.",
+		Seed: func(ctx context.Context, t model.Task, ws *agent.Workspace) (any, error) {
+			if err := seedWorkspace(t, ws); err != nil {
+				return nil, err
 			}
-			s.logf("[checker %d] validated on attempt %d: %s", t.ID, round+1, path)
-			return path, nil
-		}
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		s.logf("[checker %d] attempt %d rejected: %v", t.ID, round+1, verr)
-		if round >= maxFeedbackRounds {
-			return "", fmt.Errorf("checker: task %d failed validation after %d attempts: %w", t.ID, round+1, verr)
-		}
-		ev, err = sess.Continue(ctx, feedbackPrompt(verr, ev, round+1))
+			refs, err := s.referenceOutputs(ctx, t, ws)
+			if err != nil {
+				return nil, err
+			}
+			if err := writeRefs(ws, refs); err != nil {
+				return nil, err
+			}
+			return refs, nil
+		},
+		System: systemPrompt,
+		Task:   func(t model.Task, _ any) string { return taskPrompt(t) },
+		Validate: func(ctx context.Context, t model.Task, state any, artifact string) error {
+			refs, _ := state.([]string)
+			return validate(ctx, t, refs, artifact)
+		},
+		Feedback: feedbackPrompt,
 	}
 }
 
-// locateArtifact resolves the file the session declared final, falling back to
-// checker.py when the session ended without finish.
-func locateArtifact(ws *agent.Workspace, ev agent.Event) (string, error) {
-	name := strings.TrimSpace(ev.Artifact)
-	if name == "" {
-		name = artifactName
-	}
-	path, err := ws.Resolve(name)
-	if err != nil {
-		return "", &CaseError{Case: "artifact", Want: "a file inside the workspace", Got: err.Error()}
-	}
-	st, err := os.Stat(path)
-	if err != nil || st.Size() == 0 {
-		got := "missing"
-		if err == nil {
-			got = "empty"
-		}
-		if ev.Err != "" {
-			got += " (" + ev.Err + ")"
-		}
-		return "", &CaseError{Case: "artifact", Want: name + " present and non-empty", Got: got}
-	}
-	return path, nil
+func (s *Synth) options() synth.Options {
+	return synth.Options{LLM: s.LLM, Logf: s.Logf, MaxTurns: s.MaxTurns, MaxRounds: maxFeedbackRounds, Wall: synthWall, Arbiter: s.Arbiter}
 }
 
 func (s *Synth) install(t model.Task, src string) (string, error) {

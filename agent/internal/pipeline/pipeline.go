@@ -37,6 +37,9 @@ type Options struct {
 	Store    *store.Store
 	LLM      *llm.Client
 	NoTriage bool // skip the diagnosis request (ablation)
+	// Hints feeds compiler diagnostics of the target (g++ -Wall -Wextra) to
+	// the triage and attack prompts. Opt-in so the effect can be measured.
+	Hints bool
 	// PairTokens caps the model input tokens spent on one pair. Zero means
 	// unlimited. Misses are what blow a quota: a pair that resists costs five
 	// to ten times a pair that falls, so the cap is what makes a full pass over
@@ -84,6 +87,7 @@ type PairResult struct {
 	Rounds    int
 	InTokens  int
 	OutTokens int
+	Hints     bool // compiler diagnostics were non-empty and shown to the model
 	Err       error
 }
 
@@ -101,6 +105,17 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 			res.Err = fmt.Errorf("%s does not build here: %w", sol.Name, err)
 			o.logf("[%d-%s] %v", t.ID, shortName(t.ID, target.Name), res.Err)
 			return res
+		}
+	}
+
+	if o.Hints {
+		if d, ok := o.Gate.Runner.(runner.Diagnoser); ok {
+			diag, err := d.Diagnostics(ctx, target)
+			if err != nil {
+				o.logf("[%d-%s] diagnostics: %v", t.ID, shortName(t.ID, target.Name), err)
+			}
+			target.Diagnostics = diag
+			res.Hints = len(diag) > 0
 		}
 	}
 
@@ -212,7 +227,7 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 		MaxResultChars: 3500,
 		MaxInputTokens: tokenCap,
 		Log:            o.Logf,
-		Hook:           transcriptHook(filepath.Join(dir, "transcript.jsonl")),
+		Hook:           agent.TranscriptHook(filepath.Join(dir, "transcript.jsonl")),
 	}
 	sess := agent.NewSession(loop, prompts.System(), prompts.Attack(t, target, st))
 
@@ -407,27 +422,6 @@ func launcher(base, lang string) string {
 	return "#!/bin/sh\n" +
 		"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
 		"exec " + runner.PythonPath() + " \"$d/" + base + ".py\" \"$@\"\n"
-}
-
-// transcriptHook appends every message of an agent session to a JSONL file, so a
-// run can be explained later without keeping the model in memory.
-func transcriptHook(path string) func(role, content string) {
-	return func(role, content string) {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		raw, err := json.Marshal(map[string]any{
-			"at":      time.Now().Format(time.RFC3339),
-			"role":    role,
-			"content": content,
-		})
-		if err != nil {
-			return
-		}
-		f.Write(append(raw, '\n'))
-	}
 }
 
 // sampleGenerator runs a generator for a range of seeds and returns the produced

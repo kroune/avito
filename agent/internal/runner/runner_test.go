@@ -132,3 +132,26 @@ func TestCompare(t *testing.T) {
 		t.Fatal("extra tokens must be WA")
 	}
 }
+
+func TestMemoryLimitFromPeakRSS(t *testing.T) {
+	// 300 MiB touched page by page must exceed a 256 MiB limit and pass a 512 one.
+	sol, input := setup(t, "s.py", "b=bytearray(300<<20)\nprint(len(b))\n")
+	r := newRunner(t)
+	res, err := r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 4000, TLMS: 8000, MemoryMB: 256}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PeakRSSMB == 0 {
+		t.Skip("peak RSS not reported on this platform")
+	}
+	if res.Verdict != model.VerdictML {
+		t.Fatalf("want ML, got %s with peak %d MiB", res.Verdict, res.PeakRSSMB)
+	}
+	res, err = r.Run(context.Background(), Spec{Sol: sol, Input: input, Limits: model.Limits{TimeMS: 4000, TLMS: 8000, MemoryMB: 512}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Verdict != model.VerdictOK {
+		t.Fatalf("want OK under a 512 MiB limit, got %s (%s)", res.Verdict, res.Stderr)
+	}
+}

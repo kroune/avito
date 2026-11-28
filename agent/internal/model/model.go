@@ -27,6 +27,9 @@ type Solution struct {
 	Lang   string // "py" | "cpp"
 	Path   string // absolute path on disk
 	Source string // file contents (small, always kept in memory)
+	// Diagnostics holds compiler warnings for the source when the run asked
+	// for them (opt-in hints for the model). Never persisted.
+	Diagnostics string `json:"-"`
 }
 
 // Task is one problem of the contest with everything the platform publishes.
@@ -86,6 +89,9 @@ type RunResult struct {
 	Stdout   string
 	Stderr   string
 	ExitCode int
+	// PeakRSSMB is the maximum resident set size of the child in MiB, 0 when
+	// the platform does not report it.
+	PeakRSSMB int64
 	// CPUList holds every measured run when the runner repeats a timing pass.
 	CPUList []int64
 	// Runs counts how many times the solution was executed.
@@ -104,6 +110,9 @@ type Evidence struct {
 	Margin        float64 `json:"margin"`       // target cpu / tl threshold
 	Canonical     bool    `json:"canonical"`    // input passed canonicalisation
 	SampleCount   int     `json:"sample_count"` // distinct inputs behind this claim
+	// InputValid records what the synthesised input validator said: "ok",
+	// "rejected", "error: ..." or "" when no validator was available.
+	InputValid string `json:"input_valid,omitempty"`
 }
 
 // Candidate is a single proposed countertest plus the proof it carries.

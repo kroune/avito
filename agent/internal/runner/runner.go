@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"hackagent/internal/agent"
@@ -89,6 +91,68 @@ func PythonPath() string {
 }
 
 func (l *Local) Name() string { return "local" }
+
+// Diagnoser is implemented by runners that can produce compiler diagnostics
+// for a solution. The pipeline uses it only when hints are switched on.
+type Diagnoser interface {
+	Diagnostics(ctx context.Context, sol model.Solution) (string, error)
+}
+
+// Diagnostics compiles a C++ solution with -Wall -Wextra and returns the
+// compiler's stderr, cached by source hash. Python solutions get "" because
+// the standard library ships no linter. The output is a hint for the model,
+// never a verdict: the real build uses CompileFlags.
+func (l *Local) Diagnostics(ctx context.Context, sol model.Solution) (string, error) {
+	if sol.Lang != "cpp" {
+		return "", nil
+	}
+	sum := sha256.Sum256([]byte(sol.Source))
+	key := hex.EncodeToString(sum[:8])
+	cache := filepath.Join(l.BinDir, key+".diag")
+	if raw, err := os.ReadFile(cache); err == nil {
+		return string(raw), nil
+	}
+	if err := os.MkdirAll(l.BinDir, 0o755); err != nil {
+		return "", err
+	}
+	src := filepath.Join(l.BinDir, key+".cpp")
+	if err := os.WriteFile(src, []byte(sol.Source), 0o644); err != nil {
+		return "", err
+	}
+	args := append([]string{"-Wall", "-Wextra", "-Wshadow", "-fno-diagnostics-color"}, CompileFlags(os.DevNull, src)...)
+	cmd := exec.CommandContext(ctx, "g++", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	_ = cmd.Run() // a failed build still yields diagnostics worth showing
+	out := compactDiagnostics(stderr.String(), src, 4000)
+	_ = os.WriteFile(cache, []byte(out), 0o644)
+	return out, nil
+}
+
+// compactDiagnostics strips the cache path from the compiler output and keeps
+// only warning and error lines with their source excerpt, capped at n bytes.
+func compactDiagnostics(s, src string, n int) string {
+	var b strings.Builder
+	keep := false
+	for _, ln := range strings.Split(s, "\n") {
+		ln = strings.ReplaceAll(ln, src+":", "line ")
+		switch {
+		case strings.Contains(ln, "warning:") || strings.Contains(ln, "error:"):
+			keep = true
+		case strings.HasPrefix(strings.TrimSpace(ln), "note:") || strings.HasPrefix(ln, "In file included") || strings.Contains(ln, "In function") || strings.Contains(ln, "In member function"):
+			keep = false
+		}
+		if keep && strings.TrimSpace(ln) != "" {
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+		if b.Len() > n {
+			b.WriteString("…\n")
+			break
+		}
+	}
+	return b.String()
+}
 
 // Prepare compiles C++ sources into the artifact cache.
 func (l *Local) Prepare(ctx context.Context, sol model.Solution) error {
@@ -245,9 +309,15 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 	if cmd.ProcessState != nil {
 		res.CPUms = cmd.ProcessState.UserTime().Milliseconds() + cmd.ProcessState.SystemTime().Milliseconds()
 		res.ExitCode = cmd.ProcessState.ExitCode()
+		res.PeakRSSMB = peakRSSMB(cmd.ProcessState)
 	}
 
 	switch {
+	case spec.Limits.MemoryMB > 0 && res.PeakRSSMB > int64(spec.Limits.MemoryMB):
+		// The judge enforces its memory limit by killing the process; here it is
+		// measured after the fact, which is the same verdict one step later.
+		res.Verdict = model.VerdictML
+		res.Stderr = fmt.Sprintf("peak RSS %d MiB over the %d MiB limit\n%s", res.PeakRSSMB, spec.Limits.MemoryMB, res.Stderr)
 	case runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil:
 		// The wall clock ran out before the process exited. The measured CPU
 		// time is kept as is: when it is below the threshold the gate will see a
@@ -325,3 +395,16 @@ func truncate(s string, n int) string {
 }
 
 var _ io.Writer = (*limitedBuffer)(nil)
+
+// peakRSSMB reads the child's maximum resident set size from its rusage. Darwin
+// reports it in bytes, Linux in kilobytes.
+func peakRSSMB(st *os.ProcessState) int64 {
+	ru, ok := st.SysUsage().(*syscall.Rusage)
+	if !ok || ru == nil {
+		return 0
+	}
+	if runtime.GOOS == "darwin" {
+		return ru.Maxrss >> 20
+	}
+	return ru.Maxrss >> 10
+}

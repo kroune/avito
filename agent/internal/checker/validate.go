@@ -11,21 +11,11 @@ import (
 	"unicode"
 
 	"hackagent/internal/model"
+	"hackagent/internal/synth"
 )
 
-// CaseError names the acceptance case a checker failed. It is the error type
-// Ensure returns when synthesis gives up, so a caller can tell a validation
-// failure from a harness failure.
-type CaseError struct {
-	Case   string // e.g. "sample 1 / first-token"
-	Want   string // the rule the case enforces
-	Got    string // observed exit code and reason
-	Target string // the target output the checker saw
-}
-
-func (e *CaseError) Error() string {
-	return fmt.Sprintf("case %s: want %s, got %s", e.Case, e.Want, e.Got)
-}
+// CaseError is the synth.CaseError the checker's acceptance cases return.
+type CaseError = synth.CaseError
 
 // acceptanceCase is one mechanical test of a checker on one sample.
 type acceptanceCase struct {

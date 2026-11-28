@@ -39,6 +39,13 @@ type Gate struct {
 	// none exists. When it returns a path, multi-answer tasks use it instead of
 	// refusing output differences.
 	CheckerFor func(t model.Task) string
+
+	// ValidatorFor returns the path of a validated input validator for the task,
+	// or "" when none exists. Validate runs it: ok is false with a reason when
+	// the input breaks a constraint of the statement; err means the validator
+	// itself failed, which is noted but does not reject the candidate.
+	ValidatorFor func(t model.Task) string
+	Validate     func(ctx context.Context, validatorPath, inputPath string) (ok bool, reason string, err error)
 }
 
 // Result of one gate check.
@@ -78,6 +85,24 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 			InputLines: strings.Count(canonical, "\n"),
 			Evidence:   model.Evidence{Canonical: !changed},
 		},
+	}
+
+	// Validity is checked before anything runs: an input the statement forbids
+	// is not a countertest whatever the solutions do with it.
+	if g.ValidatorFor != nil && g.Validate != nil {
+		if vp := g.ValidatorFor(t); vp != "" {
+			ok, reason, verr := g.Validate(ctx, vp, canonPath)
+			switch {
+			case verr != nil:
+				res.Candidate.Evidence.InputValid = "error: " + verr.Error()
+			case !ok:
+				res.Candidate.Evidence.InputValid = "rejected"
+				res.Reason = "input violates the statement: " + reason
+				return res, nil
+			default:
+				res.Candidate.Evidence.InputValid = "ok"
+			}
+		}
 	}
 
 	ref, err := g.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: canonPath, Limits: t.Limits, Repeats: 1})

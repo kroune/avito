@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"hackagent/internal/arbiter"
 	"hackagent/internal/checker"
 	"hackagent/internal/fetch"
 	"hackagent/internal/llm"
@@ -34,6 +35,8 @@ import (
 	"hackagent/internal/prompts"
 	"hackagent/internal/runner"
 	"hackagent/internal/store"
+	"hackagent/internal/synth"
+	"hackagent/internal/validator"
 	"hackagent/internal/verify"
 )
 
@@ -64,6 +67,8 @@ func main() {
 		err = cmdRun(ctx, os.Args[2:])
 	case "checker":
 		err = cmdChecker(ctx, os.Args[2:])
+	case "validator":
+		err = cmdValidator(ctx, os.Args[2:])
 	case "gate":
 		err = cmdGate(ctx, os.Args[2:])
 	case "recheck":
@@ -178,6 +183,7 @@ func cmdClassify(ctx context.Context, args []string) error {
 func cmdRun(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	dir := fs.String("dir", "data", "data directory")
+	label := fs.String("label", "", "experiment label: results go to <dir>/exp/<label>/{breakers,work} instead of <dir>/{breakers,work}")
 	taskIDs := fs.String("tasks", "", "comma separated problem ids")
 	solutions := fs.String("solutions", "", "comma separated solution numbers, e.g. 1,2,5")
 	workers := fs.Int("workers", 3, "pairs processed in parallel")
@@ -186,6 +192,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	maxStrategies := fs.Int("max-strategies", 4, "strategies tried per pair")
 	budget := fs.Duration("pair-budget", 12*time.Minute, "wall clock per pair")
 	pairTokens := fs.Int("pair-tokens", 0, "model input tokens per pair, 0 means unlimited")
+	hints := fs.Bool("hints", false, "show compiler diagnostics of the target to the model")
+	useValidators := fs.Bool("validators", true, "synthesise an input validator per task and reject inputs it refuses")
+	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer to checker and validator synthesis")
 	onlyPending := fs.Bool("only-pending", true, "skip pairs that already have a proven countertest")
 	fs.Parse(args)
 
@@ -205,7 +214,12 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	breakersDir, workDir := filepath.Join(*dir, "breakers"), filepath.Join(*dir, "work")
+	if *label != "" {
+		breakersDir = filepath.Join(*dir, "exp", *label, "breakers")
+		workDir = filepath.Join(*dir, "exp", *label, "work")
+	}
+	st, err := store.Open(breakersDir)
 	if err != nil {
 		return err
 	}
@@ -217,7 +231,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	local.TimingSem = make(chan struct{}, 1)
 	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4}
 	opts := &pipeline.Options{
-		WorkDir:       filepath.Join(*dir, "work"),
+		WorkDir:       workDir,
 		Gate:          gate,
 		Store:         st,
 		LLM:           client,
@@ -226,6 +240,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		MaxStrategies: *maxStrategies,
 		PairBudget:    *budget,
 		PairTokens:    *pairTokens,
+		Hints:         *hints,
 		Logf:          func(f string, a ...any) { log.Printf(f, a...) },
 	}
 
@@ -262,6 +277,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	// checker exists. Synthesis runs before the workers so that every pair of a
 	// task sees the same checker; a failure just leaves that task without one.
 	synth := &checker.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "checkers"), Logf: log.Printf}
+	if *useArbiter {
+		synth.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+	}
 	ensured := map[int]bool{}
 	for _, j := range jobs {
 		if ensured[j.t.ID] || !checker.NeedsChecker(j.t) {
@@ -280,12 +298,42 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 	gate.CheckerFor = synth.Cached
 
+	// Every task gets an input validator: the judge's own is hidden, and an
+	// input outside the statement is not a countertest however lethal it is.
+	if *useValidators {
+		vs := &validator.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "validators"), Logf: log.Printf}
+		if *useArbiter {
+			vs.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+		}
+		done := map[int]bool{}
+		for _, j := range jobs {
+			if done[j.t.ID] {
+				continue
+			}
+			done[j.t.ID] = true
+			path, err := vs.Ensure(ctx, j.t)
+			switch {
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case err != nil:
+				log.Printf("task %d: no validator, inputs are not checked against the statement: %v", j.t.ID, err)
+			default:
+				log.Printf("task %d: validator %s", j.t.ID, path)
+			}
+		}
+		gate.ValidatorFor = vs.Cached
+		gate.Validate = validator.Run
+	}
+
 	log.Printf("running %d pairs with %d workers, model %s", len(jobs), *workers, client.Model())
 
 	sem := make(chan struct{}, *workers)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	found, failed := 0, 0
+	var inTok, outTok int
+	var hinted int
+	started := time.Now()
 	for _, j := range jobs {
 		wg.Add(1)
 		go func(j job) {
@@ -300,6 +348,11 @@ func cmdRun(ctx context.Context, args []string) error {
 			} else {
 				failed++
 			}
+			inTok += res.InTokens
+			outTok += res.OutTokens
+			if res.Hints {
+				hinted++
+			}
 			if res.Err != nil {
 				log.Printf("[%s] stopped: %v", res.Target, res.Err)
 			}
@@ -311,7 +364,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	// Gate is not safe to share mutable limits across goroutines in general;
 	// setting it once per run is fine because every task in this contest has the
 	// same limits.
-	log.Printf("done: proven %d, not proven %d", found, failed)
+	log.Printf("done: proven %d, not proven %d, tokens %d in / %d out, wall %s, pairs with diagnostics shown %d",
+		found, failed, inTok, outTok, time.Since(started).Round(time.Second), hinted)
 	return nil
 }
 
@@ -321,6 +375,8 @@ func cmdChecker(ctx context.Context, args []string) error {
 	taskID := fs.Int("task", 0, "problem id")
 	fresh := fs.Bool("fresh", false, "discard a cached checker and synthesise again")
 	force := fs.Bool("force", false, "synthesise even when the task is classified as unique")
+	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer after the mechanical floor")
+	out := fs.String("out", "", "checker directory, default <dir>/checkers")
 	fs.Parse(args)
 	if *taskID <= 0 {
 		return fmt.Errorf("--task is required")
@@ -356,13 +412,22 @@ func cmdChecker(ctx context.Context, args []string) error {
 	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
 		return err
 	}
-	synth := &checker.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "checkers"), Logf: log.Printf}
+	cdir := filepath.Join(*dir, "checkers")
+	if *out != "" {
+		cdir = *out
+	}
+	synth := &checker.Synth{LLM: client, Runner: local, Dir: cdir, Logf: log.Printf}
+	if *useArbiter {
+		synth.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+	}
 	if *fresh {
 		if err := os.Remove(synth.Path(task.ID)); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
+	started := time.Now()
 	path, err := synth.Ensure(ctx, *task)
+	logSynth("checker", task.ID, synth.LastResult, time.Since(started), err)
 	if err != nil {
 		return err
 	}
@@ -372,6 +437,22 @@ func cmdChecker(ctx context.Context, args []string) error {
 	}
 	fmt.Println(path)
 	return nil
+}
+
+// logSynth prints one comparable line per synthesis: attempts, cost of the
+// writer and of the arbiter, wall time and every rejection reason. This is the
+// row of the "mechanical floor vs floor plus arbiter" table.
+func logSynth(kind string, taskID int, r synth.Result, wall time.Duration, err error) {
+	status := "ok"
+	if err != nil {
+		status = "failed"
+	}
+	log.Printf("%s %d: %s, attempts %d, writer %d/%d tokens, arbiter %d/%d tokens, wall %s",
+		kind, taskID, status, r.Attempts, r.Usage.InputTokens, r.Usage.OutputTokens,
+		r.Arbiter.InputTokens, r.Arbiter.OutputTokens, wall.Round(time.Second))
+	for i, rej := range r.Rejections {
+		log.Printf("%s %d: rejection %d: %s", kind, taskID, i+1, rej)
+	}
 }
 
 func cmdGate(ctx context.Context, args []string) error {
@@ -418,7 +499,9 @@ func cmdGate(ctx context.Context, args []string) error {
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
-	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB, CheckerFor: synth.Cached}
+	vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
+	gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: task.Limits.MaxInputB,
+		CheckerFor: synth.Cached, ValidatorFor: vs.Cached, Validate: validator.Run}
 	res, err := gate.Check(ctx, *task, *target, *input, *strategy, filepath.Join(*dir, "tmp"))
 	if err != nil {
 		return err
@@ -453,8 +536,13 @@ func cmdGate(ctx context.Context, args []string) error {
 func cmdReport(args []string) error {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
 	dir := fs.String("dir", "data", "data directory")
+	label := fs.String("label", "", "experiment label, see run -label")
 	fs.Parse(args)
-	st, err := store.Open(filepath.Join(*dir, "breakers"))
+	breakersDir := filepath.Join(*dir, "breakers")
+	if *label != "" {
+		breakersDir = filepath.Join(*dir, "exp", *label, "breakers")
+	}
+	st, err := store.Open(breakersDir)
 	if err != nil {
 		return err
 	}
@@ -667,6 +755,8 @@ func cmdRecheck(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("recheck", flag.ExitOnError)
 	dir := fs.String("dir", "data", "data directory")
 	taskIDs := fs.String("tasks", "", "comma separated problem ids, default all")
+	useValidators := fs.Bool("validators", true, "apply cached input validators")
+	dry := fs.Bool("dry", false, "report only, do not rewrite the store")
 	fs.Parse(args)
 	tasks, err := fetch.LoadManifest(*dir)
 	if err != nil {
@@ -695,6 +785,14 @@ func cmdRecheck(ctx context.Context, args []string) error {
 			continue
 		}
 		gate := &verify.Gate{Runner: local, Repeats: 3, MinMargin: 1.4, MaxInputBytes: t.Limits.MaxInputB, CheckerFor: synth.Cached}
+		if *useValidators {
+			vs := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
+			gate.ValidatorFor = vs.Cached
+			gate.Validate = validator.Run
+			if vs.Cached(t) == "" {
+				log.Printf("task %d: no cached validator", t.ID)
+			}
+		}
 		wrong := map[string]model.Solution{}
 		for _, w := range t.Wrong {
 			wrong[w.Name] = w
@@ -724,6 +822,9 @@ func cmdRecheck(ctx context.Context, args []string) error {
 			demoted++
 			log.Printf("[%s] DEMOTED %s/%s: %s", c.Target, c.Evidence.TargetVerdict, c.Strategy, res.Reason)
 		}
+		if *dry {
+			continue
+		}
 		if err := st.Rewrite(t.ID, func(c model.Candidate) (model.Candidate, bool) {
 			res, ok := verdicts[c.InputSHA+c.Target]
 			if !ok || !c.Accepted {
@@ -742,5 +843,61 @@ func cmdRecheck(ctx context.Context, args []string) error {
 		}
 	}
 	log.Printf("recheck: %d kept, %d demoted", kept, demoted)
+	return nil
+}
+
+// cmdValidator synthesises (or re-validates) the input validator of one task.
+func cmdValidator(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("validator", flag.ExitOnError)
+	dir := fs.String("dir", "data", "data directory")
+	taskID := fs.Int("task", 0, "problem id")
+	fresh := fs.Bool("fresh", false, "discard a cached validator and synthesise again")
+	useArbiter := fs.Bool("arbiter", false, "add an LLM reviewer after the mechanical floor")
+	out := fs.String("out", "", "validator directory, default <dir>/validators")
+	fs.Parse(args)
+	if *taskID <= 0 {
+		return fmt.Errorf("--task is required")
+	}
+	tasks, err := fetch.LoadManifest(*dir)
+	if err != nil {
+		return err
+	}
+	var task *model.Task
+	for i := range tasks {
+		if tasks[i].ID == *taskID {
+			task = &tasks[i]
+		}
+	}
+	if task == nil {
+		return fmt.Errorf("task %d not found", *taskID)
+	}
+	client, err := newLLM(filepath.Join(*dir, "budget.json"))
+	if err != nil {
+		return err
+	}
+	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
+	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
+		return err
+	}
+	vdir := filepath.Join(*dir, "validators")
+	if *out != "" {
+		vdir = *out
+	}
+	vs := &validator.Synth{LLM: client, Runner: local, Dir: vdir, Logf: log.Printf}
+	if *useArbiter {
+		vs.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+	}
+	if *fresh {
+		if err := os.Remove(vs.Path(task.ID)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	started := time.Now()
+	path, err := vs.Ensure(ctx, *task)
+	logSynth("validator", task.ID, vs.LastResult, time.Since(started), err)
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
 	return nil
 }
