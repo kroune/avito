@@ -174,9 +174,11 @@ func TestGateSizeLimit(t *testing.T) {
 	}
 }
 
-func TestGateCanonicalisesInput(t *testing.T) {
+func TestGateNormalisesOnlyWhatTheJudgeIgnores(t *testing.T) {
 	dir := t.TempDir()
-	in := writeInput(t, dir, "  1   2  \n\n\n3\n\n")
+	// Double spaces, a tab and leading blanks are accepted by the judge, so
+	// they stay; CRLF and the trailing blank lines are the only changes.
+	in := writeInput(t, dir, "  1   2\t3\r\n4\r\n  \n\n")
 	f := &fakeRunner{byName: map[string]model.RunResult{"1-correct": {Verdict: model.VerdictOK}}}
 	g := &Gate{Runner: f, Repeats: 1}
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
@@ -187,29 +189,80 @@ func TestGateCanonicalisesInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(raw) != "1 2\n3\n" {
-		t.Fatalf("canonical form is %q", string(raw))
+	if string(raw) != "  1   2\t3\n4\n" {
+		t.Fatalf("normalised form is %q: tokens and spacing must stay as submitted", string(raw))
 	}
 	if res.Candidate.Evidence.Canonical {
-		t.Fatal("evidence must record that the input had to be rewritten")
+		t.Fatal("evidence must record that line endings were normalised")
+	}
+	// A file that is already in shape passes through byte for byte.
+	in = writeInput(t, dir, "1 2\n3\n")
+	res, err = g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(res.Candidate.InputPath); string(raw) != "1 2\n3\n" || !res.Candidate.Evidence.Canonical {
+		t.Fatalf("clean input changed: %q canonical=%v", raw, res.Candidate.Evidence.Canonical)
 	}
 }
 
-func TestCanonicalize(t *testing.T) {
-	cases := []struct{ in, want string }{
-		{"1 2\n", "1 2\n"},
-		{"1  2\n\n\n", "1 2\n"},
-		{"\n\n1\t2\r\n\r\n", "1 2\n"},
-		{"1\n2", "1\n2\n"},
-		{"", ""},
+func TestGateRejectsJudgeForbiddenByteShapes(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct{ name, in, rule string }{
+		{"bom", "\xef\xbb\xbf1 2\n", "BOM"},
+		{"nul", "1 2\x00\n", "NUL"},
+		{"non-ascii", "1 \xd1\x8f\n", "non-ASCII"},
+		{"lone cr", "1\r2\n", "carriage return"},
+		{"leading blank line", "\n1 2\n", "blank line 1"},
+		{"blank line between", "1\n\n2\n", "blank line 2"},
+		{"whitespace-only line between", "1\n \t\n2\n", "blank line 2"},
+		{"plus sign", "1 +2\n", "plus sign"},
+		{"blank run", "1" + strings.Repeat(" ", MaxBlankRun+1) + "2\n", "run of"},
+		{"only whitespace", " \n\n", "no tokens"},
 	}
 	for _, tc := range cases {
-		got, changed := Canonicalize(tc.in)
-		if got != tc.want {
-			t.Fatalf("Canonicalize(%q) = %q want %q", tc.in, got, tc.want)
+		t.Run(tc.name, func(t *testing.T) {
+			in := writeInput(t, dir, tc.in)
+			f := &fakeRunner{}
+			g := &Gate{Runner: f, Repeats: 1}
+			res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Accepted || len(f.calls) != 0 {
+				t.Fatalf("forbidden shape must be rejected before anything runs: accepted=%v calls=%v", res.Accepted, f.calls)
+			}
+			if !strings.Contains(res.Reason, "byte rules") || !strings.Contains(res.Reason, tc.rule) {
+				t.Fatalf("reason %q must name the judge's rule %q", res.Reason, tc.rule)
+			}
+		})
+	}
+}
+
+func TestNormalize(t *testing.T) {
+	cases := []struct {
+		in, want string
+		changed  bool
+	}{
+		{"1 2\n", "1 2\n", false},
+		{"1  2\n\n\n", "1  2\n", true},
+		{"1\t2\r\n3\r\n", "1\t2\n3\n", true},
+		{"1\n2", "1\n2\n", true},
+		{"1 2 \n \n", "1 2 \n", true},
+		{"007 -5\n", "007 -5\n", false},
+	}
+	for _, tc := range cases {
+		got, changed, err := Normalize([]byte(tc.in))
+		if err != nil {
+			t.Fatalf("Normalize(%q): %v", tc.in, err)
 		}
-		if changed != (tc.in != tc.want) {
-			t.Fatalf("Canonicalize(%q) changed=%v", tc.in, changed)
+		if string(got) != tc.want || changed != tc.changed {
+			t.Fatalf("Normalize(%q) = %q changed=%v, want %q %v", tc.in, got, changed, tc.want, tc.changed)
+		}
+	}
+	for _, bad := range []string{"", "\n", "1\n\n2\n", "\r1\n", "+1\n", "\xff\n"} {
+		if _, _, err := Normalize([]byte(bad)); err == nil {
+			t.Fatalf("Normalize(%q) must fail", bad)
 		}
 	}
 }

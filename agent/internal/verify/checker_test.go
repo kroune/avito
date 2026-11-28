@@ -27,8 +27,12 @@ func TestGateUsesCheckerForMultiAnswer(t *testing.T) {
 	dir := t.TempDir()
 	in := writeInput(t, dir, "1\n")
 	accepts := writeChecker(t, dir, "accepts.py", "import sys\nprint('looks valid')\nsys.exit(0)\n")
-	rejects := writeChecker(t, dir, "rejects.py", "import sys\nprint('row sums differ')\nsys.exit(1)\n")
+	// rejects refuses any target output that differs from the reference's,
+	// and therefore accepts the reference's own output in the self-check.
+	rejects := writeChecker(t, dir, "rejects.py", "import sys\nif open(sys.argv[2]).read() == open(sys.argv[3]).read():\n    print('same'); sys.exit(0)\nprint('row sums differ')\nsys.exit(1)\n")
 	broken := writeChecker(t, dir, "broken.py", "import sys\nprint('cannot decide')\nsys.exit(2)\n")
+	// always rejects everything, including the reference's own output.
+	always := writeChecker(t, dir, "always.py", "import sys\nprint('row sums differ')\nsys.exit(1)\n")
 
 	cases := []struct {
 		name     string
@@ -43,6 +47,7 @@ func TestGateUsesCheckerForMultiAnswer(t *testing.T) {
 		{"checker errors", broken, "7", false, "checker failed: checker exited 2: cannot decide", ""},
 		{"no checker path keeps refusal", "", "7", false, "without a checker", ""},
 		{"same answer never reaches the checker", rejects, "1", false, "same answer", ""},
+		{"checker that rejects the reference is distrusted", always, "7", false, "rejects the reference's own output", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,5 +99,38 @@ func TestGateCheckerNotUsedForUniqueAnswers(t *testing.T) {
 	}
 	if !res.Accepted || res.Candidate.Score != 80 || called {
 		t.Fatalf("unique answers are compared by tokens, got accepted=%v score=%v checker called=%v", res.Accepted, res.Candidate.Score, called)
+	}
+}
+
+func TestGateDistrustsCheckerAfterSelfCheckFailure(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+	dir := t.TempDir()
+	in := writeInput(t, dir, "1\n")
+	always := writeChecker(t, dir, "always.py", "import sys\nprint('bad')\nsys.exit(1)\n")
+	f := &fakeRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictOK, Stdout: "7"},
+	}}
+	var reported []string
+	g := &Gate{Runner: f, Repeats: 1, CheckerFor: func(model.Task) string { return always },
+		OnCheckerFailure: func(t model.Task, input, reason string) { reported = append(reported, reason) }}
+	task := testTask(model.AnswerMulti)
+	res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
+	if err != nil || res.Accepted {
+		t.Fatalf("a checker that rejects the reference must not produce a proof: %+v %v", res, err)
+	}
+	if len(reported) != 1 || reported[0] != "bad" {
+		t.Fatalf("failure must be reported once with the checker's reason, got %v", reported)
+	}
+	if why, bad := g.CheckerSuspect(1); !bad || !strings.Contains(why, "bad") {
+		t.Fatalf("checker must be marked suspect: %q %v", why, bad)
+	}
+	// From now on the checker is not even run: the run proceeds as if the
+	// task had no checker.
+	res, err = g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
+	if err != nil || res.Accepted || !strings.Contains(res.Reason, "distrusted") || len(reported) != 1 {
+		t.Fatalf("suspect checker was consulted again: %+v %v reported=%v", res, err, reported)
 	}
 }

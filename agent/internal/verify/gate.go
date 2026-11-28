@@ -3,9 +3,10 @@
 //
 // The gate deliberately proves three separate things and never confuses them:
 // the reference solution accepts the input, the target solution fails on it, and
-// the failure class is one the judge will count. Validity is not proved here: the
-// judge's own validator is hidden, so the only defence is that inputs are produced
-// canonically.
+// the failure class is one the judge will count. Validity against the statement
+// is delegated to the task's spec or validator; validity against the judge's
+// byte rules is checked here, by rejection rather than by rewriting, so that
+// the proof is always about the bytes that will be submitted.
 package verify
 
 import (
@@ -16,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"hackagent/internal/checker"
 	"hackagent/internal/model"
@@ -46,6 +48,23 @@ type Gate struct {
 	// itself failed, which is noted but does not reject the candidate.
 	ValidatorFor func(t model.Task) string
 	Validate     func(ctx context.Context, validatorPath, inputPath string) (ok bool, reason string, err error)
+
+	// OnCheckerFailure is called when a checker rejects the reference's own
+	// output on an input, which proves the checker wrong rather than the
+	// target. The checker is then ignored for that task for the rest of the
+	// run; the callback lets the caller persist the evidence.
+	OnCheckerFailure func(t model.Task, inputPath, reason string)
+	suspect          sync.Map // task ID -> reason the checker is distrusted
+}
+
+// CheckerSuspect reports whether the task's checker was caught rejecting the
+// reference's own output during this run.
+func (g *Gate) CheckerSuspect(taskID int) (string, bool) {
+	v, ok := g.suspect.Load(taskID)
+	if !ok {
+		return "", false
+	}
+	return v.(string), true
 }
 
 // Result of one gate check.
@@ -67,12 +86,16 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 	if len(raw) == 0 {
 		return Result{Reason: "empty input"}, nil
 	}
-	canonical, changed := Canonicalize(string(raw))
+	norm, changed, berr := Normalize(raw)
+	if berr != nil {
+		return Result{Reason: "input violates the judge's byte rules: " + berr.Error()}, nil
+	}
+	canonical := string(norm)
 	canonPath := filepath.Join(workDir, "candidate.in")
-	if err := os.WriteFile(canonPath, []byte(canonical), 0o644); err != nil {
+	if err := os.WriteFile(canonPath, norm, 0o644); err != nil {
 		return Result{}, err
 	}
-	sum := sha256.Sum256([]byte(canonical))
+	sum := sha256.Sum256(norm)
 
 	res := Result{
 		Candidate: model.Candidate{
@@ -183,6 +206,10 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 			if g.CheckerFor != nil {
 				path = g.CheckerFor(t)
 			}
+			if why, bad := g.CheckerSuspect(t.ID); bad {
+				res.Reason = "outputs differ from the reference, but the task's checker is distrusted since it rejected the reference's own output (" + why + ")"
+				return res, nil
+			}
 			if path == "" {
 				res.Reason = "outputs differ from the reference (" + diffNote(ref.Stdout, targetRes.Stdout) +
 					"), but the problem may have several correct answers; a difference is not proof without a checker"
@@ -197,6 +224,24 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 			}
 			if ok {
 				res.Reason = "checker accepts the target's output"
+				return res, nil
+			}
+			// Before a rejection counts, the checker must accept the
+			// reference's own output on the same input. A checker that
+			// rejects the author's answer is broken, and every rejection it
+			// produced would be a manufactured proof.
+			selfOK, selfReason, selfErr := checker.Run(ctx, path, canonPath, ref.Stdout, ref.Stdout)
+			if selfErr != nil {
+				res.Reason = "checker failed on the reference's own output: " + selfErr.Error()
+				return res, nil
+			}
+			if !selfOK {
+				why := "checker rejects the reference's own output: " + selfReason
+				g.suspect.LoadOrStore(t.ID, why)
+				if g.OnCheckerFailure != nil {
+					g.OnCheckerFailure(t, canonPath, selfReason)
+				}
+				res.Reason = "outputs differ, but the " + why + "; checker distrusted for this run"
 				return res, nil
 			}
 			res.Accepted = true
@@ -217,54 +262,89 @@ func (g *Gate) isMultiAnswer(t model.Task) bool {
 	return t.AnswerMode == model.AnswerMulti || t.AnswerMode == model.AnswerUnknown
 }
 
-// Canonicalize rewrites an input into the shape the judge's validator is most
-// likely to accept: single spaces, no padding, no empty lines, one trailing
-// newline. It reports whether anything changed, which is worth keeping in the
-// proof record because the judge demonstrably cares about byte shape.
-func Canonicalize(s string) (string, bool) {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	lines := strings.Split(s, "\n")
-	out := make([]string, 0, len(lines))
-	for _, ln := range lines {
-		ln = strings.TrimRight(ln, " \t")
-		ln = collapseSpaces(strings.TrimLeft(ln, " \t"))
-		out = append(out, ln)
+// Normalize applies the judge's byte rules to a candidate. It rejects, naming
+// the rule, every shape the judge was measured to reject: a UTF-8 BOM, a NUL
+// byte, any non-ASCII byte, a lone carriage return, a blank line before the
+// end of the content, a plus sign on a number, a run of blanks of more than
+// MaxBlankRun bytes on one line. It changes bytes only in the two ways the
+// judge demonstrably does not care about: CRLF becomes LF and the file ends
+// with exactly one newline (whitespace-only lines after the last content
+// line are dropped, a missing final newline is added). It reports whether
+// anything changed. Spacing inside a line is left exactly as given: the judge
+// accepts it and the proof must be for the submitted bytes.
+func Normalize(raw []byte) ([]byte, bool, error) {
+	if len(raw) >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+		return nil, false, fmt.Errorf("UTF-8 BOM at the start of the file")
 	}
-	// Empty lines carry no meaning in this problem set and are the shape most
-	// likely to be rejected by a strict validator, so they are dropped entirely.
-	compact := out[:0]
-	for _, ln := range out {
-		if ln == "" {
-			continue
+	for i, b := range raw {
+		switch {
+		case b == 0:
+			return nil, false, fmt.Errorf("NUL byte at offset %d", i)
+		case b >= 0x80:
+			return nil, false, fmt.Errorf("non-ASCII byte 0x%02x at offset %d", b, i)
 		}
-		compact = append(compact, ln)
 	}
-	out = compact
-	res := strings.Join(out, "\n")
-	if res != "" {
-		res += "\n"
+	s := string(raw)
+	changed := false
+	if strings.Contains(s, "\r\n") {
+		s = strings.ReplaceAll(s, "\r\n", "\n")
+		changed = true
 	}
-	return res, res != s
+	if i := strings.IndexByte(s, '\r'); i >= 0 {
+		return nil, false, fmt.Errorf("lone carriage return at offset %d", i)
+	}
+	lines := strings.Split(s, "\n")
+	hadFinalNewline := strings.HasSuffix(s, "\n")
+	if hadFinalNewline {
+		lines = lines[:len(lines)-1]
+	}
+	last := len(lines)
+	for last > 0 && strings.TrimLeft(lines[last-1], " \t") == "" {
+		last--
+	}
+	if last == 0 {
+		return nil, false, fmt.Errorf("input holds no tokens")
+	}
+	if last != len(lines) || !hadFinalNewline {
+		changed = true
+	}
+	lines = lines[:last]
+	for i, ln := range lines {
+		if strings.TrimLeft(ln, " \t") == "" {
+			return nil, false, fmt.Errorf("blank line %d before the end of the content", i+1)
+		}
+		if run := longestBlankRun(ln); run > MaxBlankRun {
+			return nil, false, fmt.Errorf("line %d holds a run of %d blanks; the judge rejects a megabyte of padding", i+1, run)
+		}
+		for _, tok := range strings.Fields(ln) {
+			if tok[0] == '+' {
+				return nil, false, fmt.Errorf("plus sign on token %q on line %d", clip(tok), i+1)
+			}
+		}
+	}
+	out := strings.Join(lines, "\n") + "\n"
+	return []byte(out), changed, nil
 }
 
-func collapseSpaces(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	space := false
-	for _, r := range s {
-		if r == ' ' || r == '\t' {
-			if space {
-				continue
+// MaxBlankRun is the longest run of blanks on one line the gate lets through.
+// The judge accepts a 100 KB padded file and rejects a 1 MiB run of spaces;
+// no honest input needs more than a few blanks between two tokens, so the
+// gate draws the line where speclib does.
+const MaxBlankRun = 4096
+
+func longestBlankRun(s string) int {
+	best, cur := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' {
+			cur++
+			if cur > best {
+				best = cur
 			}
-			space = true
-			b.WriteRune(' ')
-			continue
+		} else {
+			cur = 0
 		}
-		space = false
-		b.WriteRune(r)
 	}
-	return strings.TrimRight(b.String(), " ")
+	return best
 }
 
 func diffNote(ref, got string) string {

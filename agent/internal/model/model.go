@@ -111,7 +111,7 @@ type Evidence struct {
 	RefVerdict    Verdict `json:"ref_verdict"`
 	TargetVerdict Verdict `json:"target_verdict"`
 	Margin        float64 `json:"margin"`       // target cpu / tl threshold
-	Canonical     bool    `json:"canonical"`    // input passed canonicalisation
+	Canonical     bool    `json:"canonical"`    // bytes passed the judge's byte rules unchanged (no CRLF or trailing blank lines to drop)
 	SampleCount   int     `json:"sample_count"` // distinct inputs behind this claim
 	// InputValid records what the synthesised input validator said: "ok",
 	// "rejected", "error: ..." or "" when no validator was available.
@@ -120,19 +120,23 @@ type Evidence struct {
 
 // Candidate is a single proposed countertest plus the proof it carries.
 type Candidate struct {
-	ID         string   `json:"id"`
-	TaskID     int      `json:"task_id"`
-	Target     string   `json:"target"` // solution name, e.g. "1-3"
-	Strategy   string   `json:"strategy"`
-	InputPath  string   `json:"input_path"`
-	InputSHA   string   `json:"input_sha"`
-	InputBytes int      `json:"input_bytes"`
-	InputLines int      `json:"input_lines"`
-	Evidence   Evidence `json:"evidence"`
-	Score      float64  `json:"score"`
-	Accepted   bool     `json:"accepted"`
-	Reject     string   `json:"reject,omitempty"`
-	Notes      string   `json:"notes,omitempty"`
+	ID         string `json:"id"`
+	TaskID     int    `json:"task_id"`
+	Target     string `json:"target"` // solution name, e.g. "1-3"
+	Strategy   string `json:"strategy"`
+	InputPath  string `json:"input_path"`
+	InputSHA   string `json:"input_sha"`
+	InputBytes int    `json:"input_bytes"`
+	InputLines int    `json:"input_lines"`
+	// Artifact says what produced the input: "generator" (a Python program
+	// sampled with seeds), "literal" (a file used byte for byte) or "fuzz"
+	// (the task spec's generator driven by the harness).
+	Artifact string   `json:"artifact,omitempty"`
+	Evidence Evidence `json:"evidence"`
+	Score    float64  `json:"score"`
+	Accepted bool     `json:"accepted"`
+	Reject   string   `json:"reject,omitempty"`
+	Notes    string   `json:"notes,omitempty"`
 	// BugClass and Hypothesis come from the triage step and explain why this
 	// strategy was chosen for this solution.
 	BugClass   string `json:"bug_class,omitempty"`
