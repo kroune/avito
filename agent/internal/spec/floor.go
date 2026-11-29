@@ -134,7 +134,7 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 		if len(seen) < need {
 			return &CaseError{Case: "profile " + profile + " / variety",
 				Want: fmt.Sprintf("at least %d of %d seeds produce different inputs; this profile must sample the whole space of valid inputs, so when the statement promises the input is derived from a hidden object (a tournament, a sequence of operations, a tree, a permutation), draw that object at random and derive the input from it instead of emitting a few fixed shapes", need, FloorSeeds),
-				Got: fmt.Sprintf("only %d distinct inputs over %d seeds", len(seen), FloorSeeds)}
+				Got:  fmt.Sprintf("only %d distinct inputs over %d seeds", len(seen), FloorSeeds)}
 		}
 	}
 	return nil
