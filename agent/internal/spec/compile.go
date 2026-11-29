@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"hackagent/internal/agent"
+	"hackagent/internal/runner"
 )
 
 // HarnessSources contains the IO interface, both implementations, the CLI and
@@ -87,7 +88,7 @@ func Compile(ctx context.Context, sourcePath, outputPath string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := exec.LookPath("g++"); err != nil {
+	if _, err := exec.LookPath(runner.CXX()); err != nil {
 		return fmt.Errorf("spec: C++17 compiler g++ not found: %w", err)
 	}
 	dir, objects, err := compileHarnessObjects(ctx)
@@ -103,7 +104,7 @@ func Compile(ctx context.Context, sourcePath, outputPath string) error {
 	args := []string{"-std=c++17", "-O2", "-pipe", "-I", dir, absSource}
 	args = append(args, objects...)
 	args = append(args, "-o", absOutput)
-	cmd := exec.CommandContext(cctx, "g++", args...)
+	cmd := exec.CommandContext(cctx, runner.CXX(), args...)
 	agent.IsolateProcess(cmd)
 	cmd.Dir = dir
 	var diagnostics cappedBuffer
@@ -192,7 +193,7 @@ func compileHarnessCommand(ctx context.Context) (string, []string, error) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, CompileTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "g++", "-std=c++17", "-O2", "-pipe", "-I", dir,
+	cmd := exec.CommandContext(cctx, runner.CXX(), "-std=c++17", "-O2", "-pipe", "-I", dir,
 		"-c", filepath.Join(dir, "main.cpp"), filepath.Join(dir, "validator.cpp"), filepath.Join(dir, "generator.cpp"))
 	agent.IsolateProcess(cmd)
 	cmd.Dir = dir

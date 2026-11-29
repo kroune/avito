@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -138,7 +140,7 @@ func (l *Local) Diagnostics(ctx context.Context, sol model.Solution) (string, er
 		return "", err
 	}
 	args := append([]string{"-Wall", "-Wextra", "-Wshadow", "-fno-diagnostics-color"}, CompileFlags(os.DevNull, src)...)
-	cmd := exec.CommandContext(ctx, "g++", args...)
+	cmd := exec.CommandContext(ctx, CXX(), args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	_ = cmd.Run() // a failed build still yields diagnostics worth showing
@@ -213,12 +215,16 @@ func (l *Local) sanitizedBinary(ctx context.Context, sol model.Solution) (string
 		return "", err
 	}
 	args := []string{"-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=all",
-		"-std=c++17", "-Wno-narrowing", "-Wno-c++11-narrowing", "-o", out, src}
+		"-std=c++17", "-Wno-narrowing", "-Wno-c++11-narrowing"}
+	if dir := CompatIncludeDir(); dir != "" {
+		args = append(args, "-I", dir)
+	}
+	args = append(args, "-o", out, src)
 	// Recovery is wanted: a report should list every problem the input
 	// triggers, not stop at the first. ASan cannot recover from a bad access,
 	// but UBSan can, so the flag is narrowed to what makes sense.
 	args[4] = "-fsanitize-recover=undefined"
-	cmd := exec.CommandContext(ctx, "g++", args...)
+	cmd := exec.CommandContext(ctx, CXX(), args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -315,14 +321,96 @@ func (l *Local) binary(ctx context.Context, sol model.Solution) (string, error) 
 	if err := os.WriteFile(src, []byte(sol.Source), 0o644); err != nil {
 		return "", err
 	}
-	cmd := exec.CommandContext(ctx, "g++", CompileFlags(out, src)...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("compile %s: %v: %s", sol.Name, err, truncate(stderr.String(), 2000))
+	var first error
+	for i, tc := range toolchains() {
+		cmd := exec.CommandContext(ctx, tc.cxx, withStandard(CompileFlags(out, src), tc.std)...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return out, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if i == 0 {
+			first = fmt.Errorf("compile %s: %v: %s", sol.Name, err, truncate(stderr.String(), 2000))
+		}
 	}
-	return out, nil
+	return "", first
 }
+
+// toolchain is one way to build a solution. The judge's GCC accepts a few
+// things in C++17 mode that newer GCC and clang reject (parenthesised
+// aggregate init, libstdc++ bit helpers on signed types), and each compiler
+// rejects something the other takes. A solution the judge compiled must
+// build here, so the primary compiler is tried at C++17, then at C++20, then
+// the other compiler the same way, before a CE is reported.
+type toolchain struct {
+	cxx string
+	std string
+}
+
+func toolchains() []toolchain {
+	primary := CXX()
+	out := []toolchain{{primary, "-std=c++17"}, {primary, "-std=c++20"}}
+	for _, alt := range []string{"g++", "clang++", "g++-16", "g++-15", "g++-14", "g++-13"} {
+		p, err := exec.LookPath(alt)
+		if err != nil || p == primary || sameFile(p, primary) {
+			continue
+		}
+		out = append(out, toolchain{p, "-std=c++17"}, toolchain{p, "-std=c++20"})
+		break
+	}
+	return out
+}
+
+func sameFile(a, b string) bool {
+	sa, err1 := os.Stat(a)
+	sb, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(sa, sb)
+}
+
+func withStandard(flags []string, std string) []string {
+	out := append([]string(nil), flags...)
+	for i, f := range out {
+		if strings.HasPrefix(f, "-std=") {
+			out[i] = std
+		}
+	}
+	return out
+}
+
+// CXX is the C++ compiler used for every solution, the spec harness and the
+// launchers: HACK_CXX when set, else the first GNU g++ Homebrew installs
+// (Apple's clang masquerades as g++ and differs from the judge in what it
+// accepts, so a real GNU g++ is preferred when present), else g++.
+func CXX() string {
+	cxxOnce.Do(func() {
+		defer func() {
+			// Child processes (the model's bash, build.sh, harness.py) must
+			// compile with the same binary, so the choice is exported.
+			_ = os.Setenv("HACK_CXX", cxxPath)
+		}()
+		if v := strings.TrimSpace(os.Getenv("HACK_CXX")); v != "" {
+			cxxPath = v
+			return
+		}
+		for _, cand := range []string{"g++-16", "g++-15", "g++-14", "g++-13"} {
+			if p, err := exec.LookPath(cand); err == nil {
+				cxxPath = p
+				return
+			}
+		}
+		cxxPath = "g++"
+	})
+	return cxxPath
+}
+
+var (
+	cxxOnce sync.Once
+	cxxPath string
+)
 
 // CompileFlags is the g++ command line used for every C++ solution. The judge
 // runs "g++ -std=c++17 -O2 -pipe -fmax-errors=3 solution.cpp -o program" with
@@ -333,8 +421,49 @@ func (l *Local) binary(ctx context.Context, sol model.Solution) (string, error) 
 // clang makes it an error, so the warning is disabled explicitly or a
 // solution that compiles on the judge would be a CE here.
 func CompileFlags(out, src string) []string {
-	return []string{"-std=c++17", "-O2", "-pipe", "-Wno-narrowing", "-Wno-c++11-narrowing", src, "-o", out}
+	flags := []string{"-std=c++17", "-O2", "-pipe", "-Wno-narrowing", "-Wno-c++11-narrowing"}
+	if dir := CompatIncludeDir(); dir != "" {
+		flags = append(flags, "-I", dir)
+	}
+	return append(flags, src, "-o", out)
 }
+
+// CompatIncludeDir materialises the compatibility headers (a complete
+// <bits/stdc++.h> and the libstdc++ internals contest code relies on) once
+// and returns the directory to put first on the include path. Apple's SDK
+// ships a minimal bits/stdc++.h without <random> or <array>, so solutions
+// that build on the judge's GNU g++ failed here as CE.
+func CompatIncludeDir() string {
+	compatOnce.Do(func() {
+		dir := filepath.Join(os.TempDir(), "hackagent-compat-"+compatHash())
+		if err := os.MkdirAll(filepath.Join(dir, "bits"), 0o755); err != nil {
+			return
+		}
+		path := filepath.Join(dir, "bits", "stdc++.h")
+		if raw, err := os.ReadFile(path); err == nil && string(raw) == compatStdcxx {
+			compatDir = dir
+			return
+		}
+		if err := os.WriteFile(path, []byte(compatStdcxx), 0o644); err != nil {
+			return
+		}
+		compatDir = dir
+	})
+	return compatDir
+}
+
+var (
+	compatOnce sync.Once
+	compatDir  string
+)
+
+func compatHash() string {
+	sum := sha256.Sum256([]byte(compatStdcxx))
+	return hex.EncodeToString(sum[:6])
+}
+
+//go:embed compat/bits/stdc++.h
+var compatStdcxx string
 
 // Launcher returns a shell script that runs one seeded solution file
 // (<base>.py or <base>.cpp next to the script) on stdin, compiling C++ once
@@ -346,7 +475,7 @@ func Launcher(base, lang string) string {
 		return "#!/bin/sh\n" +
 			"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
 			"if [ ! -x \"$d/" + base + ".bin\" ] || [ \"$d/" + base + ".cpp\" -nt \"$d/" + base + ".bin\" ]; then\n" +
-			"  g++ " + strings.Join(CompileFlags("$d/"+base+".bin", "$d/"+base+".cpp"), " ") + " || exit 97\n" +
+			"  " + launcherCompile(base) + " || exit 97\n" +
 			"fi\n" +
 			"exec \"$d/" + base + ".bin\" \"$@\"\n"
 	}
@@ -622,4 +751,33 @@ func peakRSSMB(st *os.ProcessState) int64 {
 		return ru.Maxrss >> 20
 	}
 	return ru.Maxrss >> 10
+}
+
+// launcherCompile is the toolchain chain of binary() as one shell line, so
+// what the model builds in its workspace is what the gate runs.
+func launcherCompile(base string) string {
+	var parts []string
+	chain := toolchains()
+	for i, tc := range chain {
+		line := shellQuote(tc.cxx) + " " + strings.Join(withStandard(CompileFlags("$d/"+base+".bin", "$d/"+base+".cpp"), tc.std), " ")
+		if i == 0 {
+			// The first (judge-like) attempt's diagnostics are what the
+			// model should see when nothing builds.
+			line += " 2>\"$d/" + base + ".cerr\""
+		} else {
+			line += " 2>/dev/null"
+		}
+		parts = append(parts, line)
+	}
+	return "{ " + strings.Join(parts, " || ") + " || { cat \"$d/" + base + ".cerr\" >&2; false; }; }"
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(s, " \t'\"$`\\") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }

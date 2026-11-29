@@ -31,7 +31,7 @@ func InspectEnvironment(ctx context.Context) (Environment, error) {
 		Arch:         runtime.GOARCH,
 		GoVersion:    runtime.Version(),
 		PythonPath:   PythonPath(),
-		CompilerPath: "g++",
+		CompilerPath: CXX(),
 		CompileFlags: CompileFlags("<output>", "<source>"),
 	}
 	var err error
