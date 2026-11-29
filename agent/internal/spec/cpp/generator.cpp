@@ -85,6 +85,7 @@ public:
             static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32),
             static_cast<uint32_t>(z), static_cast<uint32_t>(z >> 32)};
         jngen::rnd.seed(state);
+        token_offset_ = static_cast<unsigned long long>(jngen::rnd.next(1000000));
     }
 
     long long integer(long long lo, long long hi, const std::string& name) override {
@@ -198,12 +199,14 @@ public:
             }
             value.push_back(c);
         }
-        if (profile() == "max_degenerate" && alphabet.size() > 1) {
+        if (profile() == "max_degenerate" && alphabet.size() > 1 && length >= 2) {
             // A maximal common prefix is the worst case for prefix and hash
             // code; a counter in the last few positions keeps tokens distinct
             // when the spec promises distinctness, instead of rejection
-            // sampling 64 identical strings.
-            unsigned long long counter = tokens_emitted_++;
+            // sampling 64 identical strings. The counter starts at a seeded
+            // offset so the profile varies across seeds even when every
+            // token is one character long.
+            unsigned long long counter = tokens_emitted_++ + token_offset_;
             int pos = length - 1;
             while (pos >= 0 && (counter > 0 || pos == length - 1)) {
                 value[static_cast<std::size_t>(pos)] =
@@ -337,6 +340,7 @@ private:
     bool line_start_ = true;
     unsigned long long operations_ = 0;
     unsigned long long tokens_emitted_ = 0;
+    unsigned long long token_offset_ = 0;
 };
 
 bool knownProfile(const std::string& profile) {

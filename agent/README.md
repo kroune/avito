@@ -39,11 +39,24 @@ task spec (below) profile by profile and runs them through the same gate
 against every wrong solution without a server-confirmed hack, token-free. The pair
 workers of a task wait `-fuzz-head-start` for it, then run alongside it; the
 attack prompt shows the model what the fuzzer already covered so it does not
-write its own brute-force loops.
+write its own brute-force loops. The fuzzer is unbounded by default: it is
+background filler on the runner slots the model is not using, and stops only
+when every pair of its task is proven or the run's wall clock ends. On the
+2026-11-29 evaluation it closed 42–44 of 50 pairs by itself, so the quality
+of the spec's generator (its profiles and seed variety) bounds the result
+more than anything the model does.
+
+A timeout the local gate cannot prove at full margin but predicts at ≥ 90 %
+of the judge's limit is kept as a fallback and submitted only after the
+pair's attack ends without a proof.
 
 The model is called a bounded, not a constant, number of times per pair: turns
-per step, rounds per strategy, strategies per pair, `-pair-tokens` and
-`-pair-budget` all cap it. A miss costs five to ten times a hit.
+per step, rounds per strategy, strategies per pair, `-pair-tokens` (shared
+across strategies so one session cannot consume it all) and `-pair-budget`
+all cap it. A session's history is kept short on purpose: a reply cut by the
+output limit keeps only its head, long derivations are compacted around the
+tool blocks they contain, and tool results are capped per turn, because the
+whole conversation is re-sent on every turn and input tokens dominate cost.
 
 ## The gate (`internal/verify`)
 
@@ -101,15 +114,21 @@ deterministic rejection-sampling attempts; process runtime and stdout are also
 bounded. The model never writes separate validator/generator functions.
 
 The harness owns profiles boundary_min, boundary_max, degenerate, tiny, small,
-random and max_size. The floor checks samples and malformed mutations, then
-five seeds per profile: each seed is generated twice and must produce identical
-bytes within 2 s, output within the size cap, acceptance by the same spec in
-ValidatorIO mode, reference survival
-within task limits, and seed variety. Synthesis has a configurable bounded
-retry policy (`run -spec-attempts`, `spec -attempts`; three full attempts by
-default), concrete compiler/case feedback, and an optional LLM arbiter (enabled by default). A missing or failed spec
-stops production work; spec execution errors fail closed and can never produce
-a locally Accepted candidate.
+random, max_size (maximal sizes, random payload) and max_degenerate (maximal
+sizes, one repeated value or letter, path/star trees: the shape that makes
+quadratic string and hash code slow). The floor checks samples and malformed
+mutations, then five seeds per profile: each seed is generated twice and must
+produce identical bytes within 2 s, output within the size cap, acceptance by
+the same spec in ValidatorIO mode, reference survival within task limits, and
+seed variety (all five seeds distinct on random, small and max_size, two of
+five on the rest). Synthesis has a configurable bounded retry policy
+(`run -spec-attempts`, `spec -attempts`; three full attempts by default),
+concrete compiler/case feedback, and an optional LLM arbiter (off by default
+since 2026-11-29: 1.8M tokens, zero rejections). A spec is versioned by its
+source and the harness it was built against, so a harness change recompiles
+a cached spec without a model call. A missing or failed spec stops production
+work; spec execution errors fail closed and can never produce a locally
+Accepted candidate.
 
 Every rejection goes to `data/specs/<id>.failures.jsonl`; the last 12 and the
 current failing bytes are shown to the writer. Generator execution failures,
