@@ -37,3 +37,8 @@ var randomSizeSpec string
 //
 //go:embed testdata/recipes.cpp
 var recipesSpec string
+
+// sumCasesSpec is the shared-total recipe quoted in the writer's prompt.
+//
+//go:embed testdata/sumcases.cpp
+var sumCasesSpec string

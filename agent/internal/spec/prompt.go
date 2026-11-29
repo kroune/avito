@@ -72,6 +72,19 @@ The pattern is always the same: the validation side reads with the ordinary call
     }
     // both modes: ensure no self-loop, no duplicate (normalised pair in a set), connectivity with a DSU over e
 
+    // sizes that share a total ("t test cases, 2 <= n <= 2e5, the sum of n over all cases <= 2e5"):
+    // bound each size by what is left, leaving the minimum for the later cases. The same code
+    // validates (a case past the total fails its bound) and generates (max profiles put the
+    // budget in the first case). No separate sum check is needed.
+    int t = io.size(1, 10000, "t"); io.eoln();
+    long long left = 200000;
+    for (int i = 0; i < t; i++) {
+        long long reserve = 2LL * (t - i - 1);
+        int n = io.size(2, (int)std::min(200000LL, left - reserve), "n"); io.eoln();
+        left -= n;
+        auto a = io.array(n, 0LL, (1LL << 18) - 1, "a"); io.eoln();
+    }
+
     // a sorted array: draw, sort, write; validation reads and checks the order
     // k distinct indices out of n, or a subset: sample, sort, write; validation reads and checks strict increase
 
@@ -92,6 +105,7 @@ Keep validation linear on the largest input. Use std::set/unordered_set, sort or
 The binary always exposes boundary_min, boundary_max, degenerate, tiny, small, random, max_size, max_degenerate. Sizes use io.size so the harness can scale them safely. boundary profiles choose endpoints and nudge one operation by seed; degenerate arrays repeat values and trees are paths/stars; tiny uses tiny sizes/values; small uses small sizes/moderate values; random samples declared ranges with moderate sizes; max_size uses upper-bound sizes with random values; max_degenerate uses upper-bound sizes with degenerate payload (one repeated value, one repeated letter, path/star trees), so the author's solution must survive maximal inputs of both kinds. All randomness is seeded jngen. Your ranges and construction must give useful seed variety: the floor requires every one of five seeds of random, small and max_size to differ, because a generator that covers only a few shapes starves the fuzzer that draws from it. max_size must be survivable by the author's solution within its limits.
 
 ## Working directory
+Every bash call already runs inside the scratch directory; use relative paths and never cd elsewhere.
 - correct.EXT and ./correct.sh: author's solution and its launcher. Its reader is a format hint, never a constraint oracle.
 - statement.md and samples/N.in/out: copies of material in this conversation; do not waste turns reading them back.
 - failing.in, when present: the current fuzz/generator/validation/reference failure to diagnose, not an automatic must-reject case.

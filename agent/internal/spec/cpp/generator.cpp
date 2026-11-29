@@ -332,7 +332,7 @@ private:
 
     void checkOutput() {
         if (out_.tellp() > maxGeneratedBytes) {
-            throw SpecError("generated output exceeds the 16 MiB harness cap");
+            throw SpecError("generated output exceeds the 16 MiB harness cap: a size drawn at its upper bound ignores a total ('sum of n over all test cases') or the statement's input size limit; bound every size by what the remaining input may still use before drawing it");
         }
     }
 

@@ -118,7 +118,9 @@ func Run(ctx context.Context, o Options, t model.Task, spec Spec, wsDir string) 
 	}
 	maxInput := o.MaxInputTokens
 	if maxInput <= 0 {
-		maxInput = 120_000
+		// Three full attempts of 12 turns fit; the old 120k ended the second
+		// attempt after three turns with "last turn" notices.
+		maxInput = 400_000
 	}
 
 	if err := os.RemoveAll(wsDir); err != nil {

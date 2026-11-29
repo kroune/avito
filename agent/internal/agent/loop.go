@@ -71,6 +71,7 @@ type Session struct {
 	msgs       []llm.Message
 	used       llm.Usage
 	lastStatus string
+	lastRepeat string
 }
 
 // Usage reports the tokens consumed by the session so far.
@@ -220,6 +221,13 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 				s.l.MaxCallsPerTurn, skipped))
 		}
 		results = capResults(results, s.l.MaxTurnResultChars)
+		// The same bash command with the same failing output twice in a row:
+		// the model is re-running instead of editing. Say so once.
+		if key := repeatKey(calls, results); key != "" && key == s.lastRepeat {
+			results = append(results, "[harness] that command already produced exactly this output; running it again changes nothing. Edit the file it depends on first.")
+		} else {
+			s.lastRepeat = key
+		}
 		nearCap := s.l.MaxInputTokens > 0 && s.used.InputTokens >= s.l.MaxInputTokens*4/5
 		rendered := renderResults(results, turn+1, s.l.MaxTurns, nearCap)
 		s.msgs = append(s.msgs, llm.Message{Role: "user", Content: rendered})
@@ -227,6 +235,17 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 	}
 	ev.Err = "turn cap reached"
 	return ev, nil
+}
+
+// repeatKey identifies a turn that was one bash call that failed, so that an
+// identical next turn can be flagged as a repeat.
+func repeatKey(calls []Call, results []string) string {
+	if len(calls) != 1 || len(results) != 1 || calls[0].Tool != "bash" {
+		return ""
+	}
+	// A pipe hides the exit code (`./spec.bin gen 0 max | head` exits 0 on a
+	// generation error), so any identical command+output pair counts.
+	return str(calls[0].Args["cmd"]) + "\x00" + results[0]
 }
 
 func (s *Session) exec(ctx context.Context, c Call) (string, error) {
@@ -554,6 +573,15 @@ func renderResults(results []string, used, max int, lastTurn bool) string {
 		b.WriteString("```result\n")
 		b.WriteString(r)
 		b.WriteString("\n```\n\n")
+	}
+	// Two cheap, model-independent corrections for mistakes seen in
+	// transcripts: cd into a directory from the training data, and the same
+	// failing command repeated instead of the file being changed.
+	for _, r := range results {
+		if strings.Contains(r, "cd: ") && strings.Contains(r, "No such file or directory") {
+			b.WriteString("The scratch directory is already the working directory of every bash call; use relative paths and do not cd.\n\n")
+			break
+		}
 	}
 	left := max - used
 	switch {

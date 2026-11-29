@@ -193,3 +193,18 @@ func TestParseCallsUnclosedFence(t *testing.T) {
 		t.Fatalf("calls=%+v ok=%v", calls, ok)
 	}
 }
+
+func TestRepeatKeyFlagsIdenticalCommand(t *testing.T) {
+	calls := []Call{{Tool: "bash", Args: map[string]any{"cmd": "./spec.bin gen 0 max | head"}}}
+	k1 := repeatKey(calls, []string{"[bash] exit=0\nspec generation error"})
+	k2 := repeatKey(calls, []string{"[bash] exit=0\nspec generation error"})
+	if k1 == "" || k1 != k2 {
+		t.Fatalf("keys %q %q", k1, k2)
+	}
+	if repeatKey(calls, []string{"[bash] exit=0\nother"}) == k1 {
+		t.Fatal("different output must not match")
+	}
+	if repeatKey([]Call{{Tool: "write"}}, []string{"x"}) != "" {
+		t.Fatal("only bash turns are keyed")
+	}
+}

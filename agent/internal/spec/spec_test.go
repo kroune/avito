@@ -283,6 +283,7 @@ func TestRangesArraysTreesTokensEnsureAndCustomGeneration(t *testing.T) {
 		{"token", tokenSpec, "abacaba\n", "abad\n"},
 		{"ensure", ensureSpec, "2\n1 1\n", "2\n1 2\n"},
 		{"recipes", recipesSpec, "3 2\n2 3 1\n1 2\n2 3\n", "3 2\n2 3 1\n1 2\n1 2\n"},
+		{"sumcases", sumCasesSpec, "2\n2\n1 2\n3\n4 5 6\n", "2\n199999\n" + strings.Repeat("1 ", 199998) + "1\n2\n1 2\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binary := compileBody(t, tc.body)
