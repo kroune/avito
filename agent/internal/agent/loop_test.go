@@ -185,3 +185,11 @@ func TestCompactAssistantKeepsToolBlocks(t *testing.T) {
 		t.Fatal("short replies must be untouched")
 	}
 }
+
+func TestParseCallsUnclosedFence(t *testing.T) {
+	reply := "Let me look.\n\n```tool\n{\"tool\":\"bash\",\"cmd\":\"python3 -c \\\"print(1)\\\"\\n\"}"
+	calls, ok := parseCalls(reply)
+	if !ok || len(calls) != 1 || calls[0].Tool != "bash" || calls[0].Args["cmd"] != "python3 -c \"print(1)\"\n" {
+		t.Fatalf("calls=%+v ok=%v", calls, ok)
+	}
+}

@@ -272,6 +272,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	drainSubmissions := func() {}
 	if *autoSubmit {
 		if *submitInterval <= 0 {
 			return fmt.Errorf("submit interval must be positive")
@@ -290,6 +291,34 @@ func cmdRun(ctx context.Context, args []string) error {
 		submitCtx, stopSubmit := context.WithCancel(ctx)
 		defer stopSubmit()
 		go func() { _ = submissionWatch(submitCtx, st, service, *submitInterval) }()
+		// The last pairs end with fallbacks that become submittable only once
+		// the pair is finished, so a final cycle runs after the workers and
+		// the verdicts are waited for (bounded, the judge answers in ~30 s).
+		drainSubmissions = func() {
+			deadline := time.Now().Add(3 * time.Minute)
+			for time.Now().Before(deadline) && ctx.Err() == nil {
+				report, err := service.Tick(ctx, func(view submit.QueueState) error {
+					return prepareSubmissionInputs(st, service.InputDir(), view)
+				})
+				for _, verdict := range report.Verdicts {
+					log.Printf("server verdict %s (%s): %s", verdict.Pair, verdict.SubmissionID, strings.Join(verdict.Statuses, ", "))
+				}
+				if len(report.Submitted) > 0 {
+					log.Printf("submitted %d input(s): %s", len(report.Submitted), strings.Join(report.Submitted, ", "))
+				}
+				if err != nil && ctx.Err() == nil {
+					log.Printf("final submission cycle: %v", err)
+				}
+				if report.Pending == 0 && len(report.Submitted) == 0 {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
+			}
+		}
 	}
 	var lifecycle *pipeline.Lifecycle
 	serverTracker := submit.NewTracker(filepath.Join(runDir, "submissions"))
@@ -552,6 +581,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	// the pairs that are still open until its own bounds end it.
 	fuzzWG.Wait()
 	stopFuzz()
+	drainSubmissions()
 
 	fuzzProofs := 0
 	if fuzzer != nil {

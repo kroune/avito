@@ -240,6 +240,15 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 		remaining := 0
 		if o.PairTokens > 0 {
 			remaining = o.PairTokens - res.InTokens
+			// A session's cost is quadratic in its turns (the history is
+			// re-sent on every turn), so one long session can eat the whole
+			// pair budget before the second strategy starts. Each strategy
+			// gets its share of what is left, and the last one gets the rest.
+			if left := len(plan) - i; left > 1 {
+				if share := remaining * 2 / left; share < remaining {
+					remaining = share
+				}
+			}
 		}
 		out := o.runStrategy(ctx, t, target, st, remaining, &triage)
 		cand, ok, attempts, rounds, err := out.cand, out.found, out.attempts, out.rounds, out.err

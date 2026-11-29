@@ -198,6 +198,20 @@ public:
             }
             value.push_back(c);
         }
+        if (profile() == "max_degenerate" && alphabet.size() > 1) {
+            // A maximal common prefix is the worst case for prefix and hash
+            // code; a counter in the last few positions keeps tokens distinct
+            // when the spec promises distinctness, instead of rejection
+            // sampling 64 identical strings.
+            unsigned long long counter = tokens_emitted_++;
+            int pos = length - 1;
+            while (pos >= 0 && (counter > 0 || pos == length - 1)) {
+                value[static_cast<std::size_t>(pos)] =
+                    alphabet[static_cast<std::size_t>(counter % alphabet.size())];
+                counter /= alphabet.size();
+                --pos;
+            }
+        }
         write_token(value);
         return value;
     }
@@ -322,6 +336,7 @@ private:
     std::ostream& out_;
     bool line_start_ = true;
     unsigned long long operations_ = 0;
+    unsigned long long tokens_emitted_ = 0;
 };
 
 bool knownProfile(const std::string& profile) {

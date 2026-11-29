@@ -461,6 +461,13 @@ func toolBlocks(reply string) []string {
 		body = strings.TrimLeft(body, " \t\r\n")
 		j := strings.Index(body, o.close)
 		if j < 0 {
+			// The model stopped right after its JSON object without closing
+			// the fence (finish_reason=stop, not a cut-off). Take the rest of
+			// the reply when it looks like one object; decodeBlock repairs
+			// missing closers.
+			if tail := strings.TrimSpace(body); strings.HasPrefix(tail, "{") || strings.HasPrefix(tail, "[") {
+				out = append(out, tail)
+			}
 			break
 		}
 		out = append(out, strings.TrimSpace(body[:j]))

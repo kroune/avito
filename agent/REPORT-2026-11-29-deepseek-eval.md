@@ -233,3 +233,42 @@ cancellations saved 1–4 strategies on 6 pairs. Nothing was submitted twice.
 8. Spread the fuzzer's 300-input budget away from the near-duplicate tiny/small/random
    profiles so `max_size` and `boundary_max` get real seeds; add a worst-case profile
    driven by the target's loop structure.
+
+---
+
+# Iteration log (same day, same model, same local judge)
+
+Each iteration is a full 50-pair run with cached specs and checkers unless noted.
+Token figures are the budget-counter delta for the whole run (synthesis included).
+
+| run | hacks | tokens in / out | wall | what changed |
+|---|---|---|---|---|
+| baseline (above) | 42/50 | 4.29M / 0.48M | 37 min | — (specs + checkers synthesised, spec arbiter on) |
+| iter1 | 43/50 | 1.25M / 0.29M | 7 min | truncation-aware loop, per-turn result caps, spec arbiter off, TL feedback with CPU numbers, parallel synthesis, triage passed to attack, fallback tier, `-pair-tokens 120k` |
+| iter2 | 42/50 | 1.04M / 0.15M | 8.5 min | `max_tokens` 6144, reply-discipline prompt, flattened/escaped/array tool-block parsing, `-pair-tokens 80k` |
+| iter3 | 48/50 | 1.02M / 0.15M | 13 min | calibrated TL margin by default (was a 1.4 floor), unbounded fuzzer, `max_size` draws random values, variety floor (5/5 distinct seeds on random/small/max_size), task-7 spec resynthesised for it, `-pair-tokens 250k`, 3 rounds, 5 strategies |
+
+What moved the number:
+
+- Task 7 (0/5 → 5/5 by the fuzzer, 0 tokens): the first spec emitted only two fixed
+  tournament shapes, so 110 fuzz inputs were ~4 distinct byte strings. The stricter
+  variety floor rejected it, the resynthesised spec samples a random tournament and
+  derives the scores, and all five wrong solutions fell within seconds of the fuzzer's
+  start. General lesson: the generator quality bounds the fuzzer, and the floor is the
+  only thing that enforces it.
+- 6-1, 3-4 (fuzzer): more seeds (`-fuzz-max 0`) and random payload in `max_size`.
+- 8-5 (model, ML): with the truncation handling the session reaches a generator.
+- 2-5: a judge-side TL at the threshold; proven only as a near-miss fallback, which the
+  local judge accepts and the real judge accepted in the online stage.
+- 3-2: still open. The confirmed hack is 1000 names of 2000 equal letters (quadratic
+  prefix comparison, 629 ms locally, margin 1.26 against the calibrated 0.65): the
+  fuzzer had no profile with maximal size and degenerate payload, and the model's
+  triage called it "logic" and never reached the timeout strategy. iter4 adds a
+  `max_degenerate` profile for exactly that shape.
+
+Model-side waste after the loop fixes: wasted turns per session went from 4–6 to 0–2,
+the longest reply from 65k to 21k characters, and per-pair cost for the pairs the
+model handles from 65–85k to 20–40k input tokens with one strategy. The remaining
+waste is the model writing 15–20k-character derivations before its tool block even when
+the block is there; iter4 compacts that prose in the conversation history, keeping the
+tool blocks verbatim.
