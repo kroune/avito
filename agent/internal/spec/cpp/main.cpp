@@ -36,7 +36,7 @@ bool parseSeed(const std::string& text, IO::Seed& seed) {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "profiles") {
-        std::cout << "boundary_min\nboundary_max\ndegenerate\ntiny\nsmall\nrandom\nmax_size\n";
+        std::cout << "boundary_min\nboundary_max\ndegenerate\ntiny\nsmall\nrandom\nmax_size\nmax_degenerate\n";
         return 0;
     }
     if (argc == 3 && std::string(argv[1]) == "validate") {

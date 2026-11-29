@@ -173,3 +173,15 @@ func TestFlattenedArgsAreLifted(t *testing.T) {
 		t.Fatalf("flattened args not lifted: %+v", calls)
 	}
 }
+
+func TestCompactAssistantKeepsToolBlocks(t *testing.T) {
+	block := "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}\n```"
+	long := strings.Repeat("reasoning ", 1000) + "\n" + block + "\nmore text\n" + block
+	got := compactAssistant(long)
+	if strings.Count(got, block) != 2 || len(got) > truncatedKeepChars+2*len(block)+300 {
+		t.Fatalf("compacted badly: %d chars, %d blocks", len(got), strings.Count(got, block))
+	}
+	if compactAssistant("short "+block) != "short "+block {
+		t.Fatal("short replies must be untouched")
+	}
+}

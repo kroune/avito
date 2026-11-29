@@ -69,7 +69,7 @@ func setup(t *testing.T, run *fakeRunner) (*Fuzzer, *store.Store) {
 		t.Fatal(err)
 	}
 	gate := &verify.Gate{Runner: run, MinMargin: 1.4, ValidatorFor: sp.Cached, Validate: spec.Validate}
-	f := &Fuzzer{Spec: sp, Gate: gate, Store: st, WorkDir: filepath.Join(dir, "work"), MaxInputs: 40, HeadStart: 50 * time.Millisecond, Logf: t.Logf, Sched: sched.New(2, 1)}
+	f := &Fuzzer{Spec: sp, Gate: gate, Store: st, WorkDir: filepath.Join(dir, "work"), MaxInputs: 48, HeadStart: 50 * time.Millisecond, Logf: t.Logf, Sched: sched.New(2, 1)}
 	return f, st
 }
 
@@ -130,7 +130,7 @@ func TestFuzzProvesSiblingWithoutModel(t *testing.T) {
 	if tried == 0 || survived != tried {
 		t.Fatalf("1-1 survived %d of %d tried", survived, tried)
 	}
-	if produced, _, proofs := status.Counts(); produced == 0 || produced > 40 || proofs != 1 {
+	if produced, _, proofs := status.Counts(); produced == 0 || produced > 48 || proofs != 1 {
 		t.Fatalf("produced %d proofs %d", produced, proofs)
 	}
 	if time.Since(started) > 30*time.Second {

@@ -532,6 +532,12 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 		return []prompts.AttemptReport{{Artifact: artifact, Strategy: st.Name,
 			Rejected: fmt.Sprintf("every one of %d generated inputs had already been tried on this target; the generator ignores its seed or repeats a tiny space", produced)}}, model.Candidate{}, false
 	}
+	if kind == "generator" && produced >= 3 && len(reports) == 1 {
+		// One distinct input out of many seeds: the "generator" is a literal
+		// in disguise, and the model must be told, or the next round will
+		// again print one case and declare it final.
+		reports[0].Outcome = strings.TrimSpace(reports[0].Outcome + fmt.Sprintf(" (the generator printed the same input for all %d seeds; read sys.argv[1] and vary the input with it, or hand in a literal case instead)", produced))
+	}
 	return compactReports(reports, dup), model.Candidate{}, false
 }
 

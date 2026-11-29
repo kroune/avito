@@ -39,14 +39,18 @@ import (
 	"hackagent/internal/synth"
 )
 
-var RequiredProfiles = []string{"boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size"}
+// RequiredProfiles are the generator's profiles. max_degenerate is maximal
+// sizes with degenerate payload (one repeated value, one repeated letter,
+// path/star trees): the shape that makes quadratic string, hash and sort
+// code slow, which max_size with random payload never reaches.
+var RequiredProfiles = []string{"boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size", "max_degenerate"}
 
 const (
 	defaultMaxAttempts = 3
 	synthWall          = 8 * time.Minute
 	artifactName       = "spec.cpp"
 	binarySuffix       = ".spec"
-	contract           = "spec.cpp contains exactly one task-specific void spec(IO&) function. The harness compiles it with C++17 against its own ValidatorIO (testlib) and GeneratorIO (jngen). ./spec.bin validate <file> exits 0 for valid input, 1 for malformed or constraint-violating input, and 2 for a spec/harness error. ./spec.bin gen <seed> <profile> emits an input through the same function and ./spec.bin profiles lists boundary_min, boundary_max, degenerate, tiny, small, random, max_size. The body uses io.integer/size/array/token/tree/eoln/eof/ensure; if (io.is_gen()) is reserved for exceptional constructive output."
+	contract           = "spec.cpp contains exactly one task-specific void spec(IO&) function. The harness compiles it with C++17 against its own ValidatorIO (testlib) and GeneratorIO (jngen). ./spec.bin validate <file> exits 0 for valid input, 1 for malformed or constraint-violating input, and 2 for a spec/harness error. ./spec.bin gen <seed> <profile> emits an input through the same function and ./spec.bin profiles lists boundary_min, boundary_max, degenerate, tiny, small, random, max_size, max_degenerate. The body uses io.integer/size/array/token/tree/eoln/eof/ensure; if (io.is_gen()) is reserved for exceptional constructive output."
 	// FloorSeeds is how many seeds per profile the floor samples.
 	FloorSeeds       = 5
 	maxFailuresShown = 12

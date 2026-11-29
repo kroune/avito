@@ -114,7 +114,7 @@ public:
             }
         } else if (profile() == "degenerate") {
             value = jngen::rnd.next(2) == 0 ? lo : cappedUpper(lo, hi, 1);
-        } else if (profile() == "max_size") {
+        } else if (profile() == "max_size" || profile() == "max_degenerate") {
             value = hi;
         } else {
             value = boundary(lo, hi);
@@ -136,7 +136,7 @@ public:
         }
         std::vector<long long> values;
         values.reserve(static_cast<std::size_t>(n));
-        if (profile() == "degenerate" && n > 0) {
+        if ((profile() == "degenerate" || profile() == "max_degenerate") && n > 0) {
             long long value = pickInteger(lo, hi, name);
             if (value < lo || value > hi) {
                 throw SpecError(name + ": generated array value escaped its range");
@@ -181,7 +181,7 @@ public:
             length = minLength + (jngen::rnd.next(5) == 0 && minLength < maxLength ? 1 : 0);
         } else if (profile() == "random") {
             length = jngen::rnd.next(minLength, maxLength);
-        } else if (profile() == "max_size") {
+        } else if (profile() == "max_size" || profile() == "max_degenerate") {
             length = maxLength;
         } else {
             length = maxLength - (jngen::rnd.next(5) == 0 && minLength < maxLength ? 1 : 0);
@@ -192,7 +192,7 @@ public:
         value.reserve(static_cast<std::size_t>(length));
         for (int i = 0; i < length; ++i) {
             char c = repeated;
-            if (profile() != "degenerate") {
+            if (profile() != "degenerate" && profile() != "max_degenerate") {
                 c = alphabet[static_cast<std::size_t>(jngen::rnd.next(
                     static_cast<int>(alphabet.size())))];
             }
@@ -208,7 +208,7 @@ public:
         }
         jngen::Tree generated;
         if (n > 1) {
-            if (profile() == "degenerate") {
+            if (profile() == "degenerate" || profile() == "max_degenerate") {
                 generated = jngen::rnd.next(2) == 0 ? jngen::Tree::bamboo(n)
                                                     : jngen::Tree::star(n);
             } else if (profile() == "boundary_min") {
@@ -293,7 +293,7 @@ private:
             // shape that finds timeouts, hash collisions and overflow.
             return boundedRandom(lo, hi, name);
         }
-        if (profile() == "degenerate") {
+        if (profile() == "degenerate" || profile() == "max_degenerate") {
             switch (jngen::rnd.next(3)) {
             case 0:
                 return lo;
@@ -326,7 +326,7 @@ private:
 
 bool knownProfile(const std::string& profile) {
     static const std::vector<std::string> profiles = {
-        "boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size"};
+        "boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size", "max_degenerate"};
     return std::find(profiles.begin(), profiles.end(), profile) != profiles.end();
 }
 

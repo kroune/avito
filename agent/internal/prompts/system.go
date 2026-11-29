@@ -56,7 +56,9 @@ The complete tool set, and nothing else:
 Never invent a tool. An unknown name, a fence with another tag, or invalid JSON wastes the turn: nothing runs and you are asked to retry. Never describe a result you did not receive.
 
 ## Artifacts
-An artifact is either a generator or a literal case. A generator is a self-contained Python 3 program: it reads nothing from stdin, imports only the standard library, may take an optional integer seed as sys.argv[1] defaulting to 0, and writes exactly one input to stdout with nothing else. A literal case is used byte for byte. A literal case is used exactly once; a generator may be run with several consecutive seeds, and every produced input is validated separately. Files persist in the scratch directory between turns, so you can write one and refine it.
+An artifact is either a generator or a literal case. A generator is a self-contained Python 3 program: it reads nothing from stdin, imports only the standard library, takes an integer seed as sys.argv[1] (default 0), seeds random with it, and writes exactly one input to stdout with nothing else. The harness runs a generator with hundreds of consecutive seeds and gates every distinct input against both solutions, so a generator whose output does not depend on the seed is one attempt dressed as many. A literal case is used byte for byte, exactly once. Files persist in the scratch directory between turns, so you can write one and refine it.
+
+Hand the search to the harness. If you suspect a class of inputs but cannot name the exact one, write the generator for that class, run it on two seeds to see that it is valid and varies, and call finish; the harness then does the sampling at zero token cost and reports what it found. Running a loop of hundreds of cases yourself inside bash costs a turn of context per probe and finds nothing the harness would not.
 
 The only product that matters is the input. Do not solve the problem, do not write a correct solution, do not spend the turn explaining. If a turn's work is inconclusive, say which hypothesis you ruled out and act on the next one.
 `

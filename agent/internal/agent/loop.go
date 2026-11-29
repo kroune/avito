@@ -147,7 +147,7 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 		ev.Usage.OutputTokens += resp.Usage.OutputTokens
 		s.used.InputTokens += resp.Usage.InputTokens
 		s.used.OutputTokens += resp.Usage.OutputTokens
-		s.msgs = append(s.msgs, llm.Message{Role: "assistant", Content: resp.Content})
+		s.msgs = append(s.msgs, llm.Message{Role: "assistant", Content: compactAssistant(resp.Content)})
 		if resp.Reasoning != "" {
 			s.l.hook("reasoning", resp.Reasoning)
 		}
@@ -600,6 +600,57 @@ func compressTruncated(s string, keep int) string {
 		return s
 	}
 	return s[:keep] + fmt.Sprintf("\n[... reply cut off by the output limit; %d characters of analysis dropped from the conversation ...]", len(s)-keep)
+}
+
+// compactLimit is the reply length past which the prose around the tool
+// blocks is shortened in the conversation. Tool blocks are kept verbatim;
+// the model's long derivations are not re-read by anyone and were costing
+// up to 30k input tokens per later turn.
+const compactLimit = 6000
+
+// compactAssistant keeps every tool block of a long reply and the first
+// truncatedKeepChars of its prose.
+func compactAssistant(s string) string {
+	if len(s) <= compactLimit {
+		return s
+	}
+	blocks := rawToolBlocks(s)
+	prose := s
+	for _, b := range blocks {
+		prose = strings.Replace(prose, b, "", 1)
+	}
+	prose = strings.TrimSpace(prose)
+	if len(prose) > truncatedKeepChars {
+		prose = prose[:truncatedKeepChars] + fmt.Sprintf("\n[... %d characters of analysis omitted from the conversation; the tool blocks below ran ...]", len(prose)-truncatedKeepChars)
+	}
+	var b strings.Builder
+	b.WriteString(prose)
+	for _, blk := range blocks {
+		b.WriteString("\n\n")
+		b.WriteString(blk)
+	}
+	return b.String()
+}
+
+// rawToolBlocks returns every fenced tool block of a reply with its fences,
+// so it can be quoted back verbatim.
+func rawToolBlocks(reply string) []string {
+	var out []string
+	rest := reply
+	for {
+		i := strings.Index(rest, "```tool")
+		if i < 0 {
+			break
+		}
+		j := strings.Index(rest[i+7:], "```")
+		if j < 0 {
+			break
+		}
+		end := i + 7 + j + 3
+		out = append(out, rest[i:end])
+		rest = rest[end:]
+	}
+	return out
 }
 
 // capResults bounds the combined size of one turn's rendered results. The
