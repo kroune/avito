@@ -290,7 +290,12 @@ private:
             return lo;
         }
         ++operations_;
-        bool nudge = (operations_ + seed()) % 5 == 0;
+        // One operation in five is nudged off the edge, chosen by the seeded
+        // generator: a modular counter made every seed produce the same
+        // first input that survived a distinctness ensure (task 2: 1200
+        // points all at (-10000,-10000) except one), so the fuzzer saw one
+        // boundary input instead of many.
+        bool nudge = jngen::rnd.next(5) == 0;
         if (profile() == "boundary_min") {
             return nudge ? lo + 1 : lo;
         }

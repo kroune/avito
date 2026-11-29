@@ -229,7 +229,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	noCross := fs.Bool("no-cross-gate", false, "do not try reference-accepted candidates against the task's other wrong solutions (ablation)")
 	onlyPending := fs.Bool("only-pending", true, "skip pairs only after a server HACKED verdict; local candidates do not close work")
 	arbiterSpecs := fs.Bool("arbiter-specs", false, "add an LLM reviewer after the C++ spec mechanical floor (2026-11-29: 1.8M input tokens over 10 tasks, zero rejections, two reviews never reached a verdict)")
-	specAttempts := fs.Int("spec-attempts", 3, "full writer/floor attempts per mandatory C++ spec synthesis")
+	specAttempts := fs.Int("spec-attempts", 3, "full writer/floor attempts per mandatory C++ spec synthesis round")
+	specWall := fs.Duration("spec-wall", 0, "how long a task keeps retrying its spec in the background after the first round fails; 0 means 3 × -pair-budget")
 	useFuzz := fs.Bool("fuzz", true, "run the harness-side fuzzer per task over the spec's profiles, token-free, before and alongside the model")
 	fuzzMax := fs.Int("fuzz-max", 0, "generated inputs per task the fuzzer may draw; 0 means unbounded, the fuzzer runs on spare runner slots until its profiles are exhausted, every pair is proven or the pair budget elapses")
 	fuzzHead := fs.Duration("fuzz-head-start", 90*time.Second, "how long a task's pair workers wait for the fuzzer before their first model call")
@@ -238,6 +239,9 @@ func cmdRun(ctx context.Context, args []string) error {
 	autoSubmit := fs.Bool("submit", false, "automatically submit new local candidates and poll server verdicts")
 	submitInterval := fs.Duration("submit-interval", 30*time.Second, "delay between automatic submission cycles")
 	fs.Parse(args)
+	if *specWall <= 0 {
+		*specWall = 3 * *budget
+	}
 	if *specAttempts < 1 {
 		return fmt.Errorf("spec attempts must be positive")
 	}
@@ -461,12 +465,44 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 	gate.CheckerFor = synth.Cached
 
-	// A working bidirectional C++ spec is mandatory before any pair can run.
-	// Failure stops the selected work instead of falling back to the historical
-	// standalone Python validator or accepting unchecked local candidates.
+	// A working bidirectional C++ spec is mandatory before any pair of its
+	// task can run: without it neither the fuzzer nor the gate can validate
+	// an input. It is never a reason to drop the task or the run. A task
+	// whose spec is still failing after the first round of attempts keeps
+	// synthesising in the background (each round is a fresh session with
+	// the failure history) while the other tasks' pairs run, and its own
+	// pairs start the moment a spec passes the floor.
 	specs := &spec.Synth{LLM: client, Runner: local, Dir: filepath.Join(*dir, "specs"), Logf: log.Printf, MaxAttempts: *specAttempts}
 	if *arbiterSpecs {
 		specs.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
+	}
+	specReady := map[int]chan struct{}{}
+	for _, t := range distinct {
+		specReady[t.ID] = make(chan struct{})
+	}
+	var specWG sync.WaitGroup
+	ensureSpec := func(ctx context.Context, t model.Task) {
+		// Bounded so a spec that can never pass does not hold the run open
+		// forever; when the bound is hit the pairs are released and fail
+		// fast with "no spec", which the report shows as such.
+		deadline := time.Now().Add(*specWall)
+		defer close(specReady[t.ID])
+		for round := 2; ctx.Err() == nil && time.Now().Before(deadline); round++ {
+			started := time.Now()
+			path, err := specs.Ensure(ctx, t)
+			if ctx.Err() != nil {
+				return
+			}
+			if r, ok := specs.Result(t.ID); ok && r.Attempts > 0 {
+				logSynth("spec", t.ID, r, time.Since(started), err)
+			}
+			if err == nil {
+				log.Printf("task %d: spec %s", t.ID, path)
+				return
+			}
+			log.Printf("task %d: spec round %d failed, retrying in the background while other tasks run: %v", t.ID, round, err)
+		}
+		log.Printf("task %d: NO SPEC after %s of retries; its pairs will be reported as unproven", t.ID, *specWall)
 	}
 	err = forEachTask(ctx, distinct, *workers, func(ctx context.Context, t model.Task) error {
 		started := time.Now()
@@ -474,13 +510,20 @@ func cmdRun(ctx context.Context, args []string) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if r, ok := specs.Result(t.ID); ok && r.Attempts > 0 {
+			logSynth("spec", t.ID, r, time.Since(started), err)
+		}
 		if err != nil {
-			return fmt.Errorf("task %d mandatory C++ spec: %w", t.ID, err)
+			log.Printf("task %d: spec round 1 failed, retrying in the background while other tasks run: %v", t.ID, err)
+			specWG.Add(1)
+			go func() {
+				defer specWG.Done()
+				ensureSpec(ctx, t)
+			}()
+			return nil
 		}
 		log.Printf("task %d: spec %s", t.ID, path)
-		if r, ok := specs.Result(t.ID); ok && r.Attempts > 0 {
-			logSynth("spec", t.ID, r, time.Since(started), nil)
-		}
+		close(specReady[t.ID])
 		return nil
 	})
 	if err != nil {
@@ -531,13 +574,20 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 		ch := make(chan struct{})
 		ready[j.t.ID] = ch
-		if fuzzer == nil || specs.Cached(j.t) == "" {
+		if fuzzer == nil {
 			close(ch)
 			continue
 		}
 		fuzzWG.Add(1)
 		go func(t model.Task) {
 			defer fuzzWG.Done()
+			// The fuzzer needs the spec; it starts when the spec lands.
+			select {
+			case <-specReady[t.ID]:
+			case <-fuzzCtx.Done():
+				close(ch)
+				return
+			}
 			fuzzer.Run(fuzzCtx, t, ch)
 		}(j.t)
 	}
@@ -556,6 +606,13 @@ func cmdRun(ctx context.Context, args []string) error {
 		wg.Add(1)
 		go func(j job) {
 			defer wg.Done()
+			// The pair needs its task's spec (gate validation) and then
+			// the fuzzer's head start.
+			select {
+			case <-specReady[j.t.ID]:
+			case <-ctx.Done():
+				return
+			}
 			select {
 			case <-ready[j.t.ID]:
 			case <-ctx.Done():
@@ -591,6 +648,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	// the pairs that are still open until its own bounds end it.
 	fuzzWG.Wait()
 	stopFuzz()
+	specWG.Wait()
 	drainSubmissions()
 
 	fuzzProofs := 0
