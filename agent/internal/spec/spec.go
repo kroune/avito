@@ -151,6 +151,20 @@ func (s *Synth) Cached(t model.Task) string {
 	if version == "" {
 		return ""
 	}
+	if !strings.HasSuffix(version, "-"+HarnessHash()) {
+		// Built against another embedded harness: the executable's generator
+		// or validator differs from what the Go side expects. Recompile the
+		// retained source once; no model call is involved.
+		mu := s.taskLock(t.ID)
+		mu.Lock()
+		p := s.reinstallStale(context.Background(), t)
+		mu.Unlock()
+		if p == "" {
+			return ""
+		}
+		s.logf("spec: task %d re-installed against the current harness: %s", t.ID, p)
+		version = s.currentVersion(t.ID)
+	}
 	source, binary := s.versionPaths(t.ID, version)
 	ss, err := os.Stat(source)
 	if err != nil || ss.Size() == 0 {
@@ -318,7 +332,7 @@ func (s *Synth) install(ctx context.Context, t model.Task, src string) (string, 
 	if err != nil {
 		return "", err
 	}
-	version := fmt.Sprintf("%x", sha256.Sum256(raw))
+	version := fmt.Sprintf("%x-%s", sha256.Sum256(raw), HarnessHash())
 	versionRoot := filepath.Join(s.Dir, "versions", strconv.Itoa(t.ID))
 	if err := os.MkdirAll(versionRoot, 0o755); err != nil {
 		return "", err
@@ -438,4 +452,24 @@ func (s *Synth) logf(format string, args ...any) {
 	if s.Logf != nil {
 		s.Logf(format, args...)
 	}
+}
+
+// reinstallStale recompiles the selected spec source when its executable was
+// linked against another embedded harness, so a harness change costs one
+// compile rather than a new model session. Returns the new binary or "".
+func (s *Synth) reinstallStale(ctx context.Context, t model.Task) string {
+	version := s.currentVersion(t.ID)
+	if version == "" || strings.HasSuffix(version, "-"+HarnessHash()) {
+		return ""
+	}
+	source, _ := s.versionPaths(t.ID, version)
+	if st, err := os.Stat(source); err != nil || st.Size() == 0 {
+		return ""
+	}
+	path, err := s.install(ctx, t, source)
+	if err != nil {
+		s.logf("spec: task %d stale version %s could not be re-installed: %v", t.ID, version, err)
+		return ""
+	}
+	return path
 }

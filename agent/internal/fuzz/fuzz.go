@@ -42,8 +42,13 @@ type Fuzzer struct {
 	// so that fuzz work never takes the slots reserved for the model's.
 	Sched   *sched.Scheduler
 	WorkDir string
-	// MaxInputs bounds the generated inputs per task; default 300.
+	// MaxInputs bounds the generated inputs per task; zero means no bound:
+	// the fuzzer is background filler that only uses runner slots the model
+	// does not need, so it keeps drawing until its profiles are exhausted,
+	// every pair is proven, MaxWall elapses or the run ends.
 	MaxInputs int
+	// MaxWall bounds one task's fuzzing from its start; zero means no bound.
+	MaxWall time.Duration
 	// HeadStart is how long the pair workers of a task wait for the fuzzer
 	// before their first model call; default 90 s. The fuzzer keeps running
 	// after it.
@@ -176,8 +181,10 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 	st.mu.Unlock()
 
 	maxInputs := f.MaxInputs
-	if maxInputs <= 0 {
-		maxInputs = 300
+	if f.MaxWall > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, f.MaxWall)
+		defer cancel()
 	}
 	maxResynth := f.MaxResynth
 	if maxResynth <= 0 {
@@ -189,7 +196,11 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 		return
 	}
 
-	f.logf("[fuzz %d] start: profiles %s, up to %d inputs, head start %s", t.ID, strings.Join(profiles, ">"), maxInputs, head)
+	if maxInputs > 0 {
+		f.logf("[fuzz %d] start: profiles %s, up to %d inputs, head start %s", t.ID, strings.Join(profiles, ">"), maxInputs, head)
+	} else {
+		f.logf("[fuzz %d] start: profiles %s, unbounded, head start %s, wall %s", t.ID, strings.Join(profiles, ">"), head, f.MaxWall)
+	}
 	exhausted := map[string]bool{}
 	dupStreak := map[string]int{}
 	// repair gives every spec-originated failure the same bounded feedback
@@ -215,10 +226,10 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 		return true
 	}
 	produced := 0
-	for seed := 0; produced < maxInputs && ctx.Err() == nil; seed++ {
+	for seed := 0; (maxInputs <= 0 || produced < maxInputs) && ctx.Err() == nil; seed++ {
 		progress := false
 		for _, profile := range profiles {
-			if ctx.Err() != nil || produced >= maxInputs {
+			if ctx.Err() != nil || (maxInputs > 0 && produced >= maxInputs) {
 				break
 			}
 			if exhausted[profile] {

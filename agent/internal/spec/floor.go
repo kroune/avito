@@ -122,8 +122,19 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 			}
 			seen[sha256.Sum256(raw)] = true
 		}
-		if len(seen) < 2 {
-			return &CaseError{Case: "profile " + profile + " / variety", Want: fmt.Sprintf("at least 2 of %d seeds produce different inputs", FloorSeeds), Got: "every seed produced the same bytes"}
+		// The random, small and max_size profiles draw from a space that is
+		// huge for any real task, so every seed must differ; a generator
+		// that emits two fixed shapes "for simplicity" starves the fuzzer
+		// (task 7: all-draws or transitive tournaments only, 0 proofs). The
+		// edge profiles may legitimately collapse onto few inputs.
+		need := 2
+		if profile == "random" || profile == "small" || profile == "max_size" {
+			need = FloorSeeds
+		}
+		if len(seen) < need {
+			return &CaseError{Case: "profile " + profile + " / variety",
+				Want: fmt.Sprintf("at least %d of %d seeds produce different inputs; this profile must sample the whole space of valid inputs, so when the statement promises the input is derived from a hidden object (a tournament, a sequence of operations, a tree, a permutation), draw that object at random and derive the input from it instead of emitting a few fixed shapes", need, FloorSeeds),
+				Got: fmt.Sprintf("only %d distinct inputs over %d seeds", len(seen), FloorSeeds)}
 		}
 	}
 	return nil

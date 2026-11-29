@@ -21,6 +21,9 @@ func TestParseCalls(t *testing.T) {
 		{"missing closing brace", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"python3 correct.py < case.txt\"}\n```", 1, "bash"},
 		{"missing two braces", "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"a.py\",\"content\":\"x = {1: 2}\"\n```", 1, "write"},
 		{"flattened args", "```tool\n{\"tool\":\"write\",\"path\":\"gen.py\",\"content\":\"print(1)\"}\n```", 1, "write"},
+		{"array of calls", "```tool\n[{\"tool\":\"write\",\"args\":{\"path\":\"a\"}},{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}]\n```", 2, "write"},
+		{"escaped block", "```tool\n{\\\"tool\\\":\\\"bash\\\",\\\"cmd\\\":\\\"echo hi\\\"}\n```", 1, "bash"},
+		{"stray closers", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\"}}]}\n```", 1, "bash"},
 		{"none", "I have no idea what to do.", 0, ""},
 		{"bad json", "```tool\nnot json at all\n```", 0, ""},
 	}

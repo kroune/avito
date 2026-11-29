@@ -3,7 +3,9 @@ package spec
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -213,4 +215,23 @@ func BuildScript() string {
 		panic(errors.New("embedded cpp/build.sh missing"))
 	}
 	return string(bytes.Clone(raw))
+}
+
+// HarnessHash identifies the embedded C++ harness. A cached spec executable
+// is only coherent with the harness it was linked against, so the version
+// of an installed spec folds this in: a generator or validator change then
+// re-installs every spec instead of silently running stale binaries.
+func HarnessHash() string {
+	h := sha256.New()
+	for _, name := range supportNames {
+		raw, err := fs.ReadFile(harnessSources, "cpp/"+name)
+		if err != nil {
+			continue
+		}
+		h.Write([]byte(name))
+		h.Write([]byte{0})
+		h.Write(raw)
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
 }

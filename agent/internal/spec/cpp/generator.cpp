@@ -286,7 +286,11 @@ private:
         if (profile() == "small") {
             return boundedRandom(lo, cappedUpper(lo, hi, 100), name);
         }
-        if (profile() == "random") {
+        if (profile() == "random" || profile() == "max_size") {
+            // max_size puts every size at its upper bound but draws the
+            // values at random: all-maximal values repeat the same bytes
+            // on every seed, while maximal size with random content is the
+            // shape that finds timeouts, hash collisions and overflow.
             return boundedRandom(lo, hi, name);
         }
         if (profile() == "degenerate") {

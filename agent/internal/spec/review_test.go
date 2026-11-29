@@ -275,7 +275,7 @@ func TestVersionedInstallReadersNeverSeeMixedPairs(t *testing.T) {
 					return
 				}
 				version := filepath.Base(filepath.Dir(binary))
-				want := fmt.Sprintf("%x", sha256.Sum256(raw))
+				want := fmt.Sprintf("%x-%s", sha256.Sum256(raw), HarnessHash())
 				if version != want || !strings.Contains(filepath.Base(binary), want) {
 					errCh <- fmt.Errorf("mixed source hash %s with binary version %s", want, version)
 					return

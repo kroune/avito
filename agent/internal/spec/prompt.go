@@ -75,6 +75,12 @@ The pattern is always the same: the validation side reads with the ordinary call
     // a sorted array: draw, sort, write; validation reads and checks the order
     // k distinct indices out of n, or a subset: sample, sort, write; validation reads and checks strict increase
 
+    // an input that must be consistent with a hidden object (scores of some tournament, the
+    // result of some sequence of operations, distances in some graph): draw the hidden object
+    // uniformly at random, derive the observable input from it, write that; validation reads the
+    // input and checks the promise it can check. Two fixed shapes ("all draws" and "transitive")
+    // are not a generator: the fuzzer then sees the same bytes on every seed and finds nothing.
+
 m must be at most the number of distinct pairs and at least n-1 when connectivity is promised; derive m's bounds from n before drawing it. Everything you may call is listed above: do not read io.hpp, main.cpp, validator.cpp, generator.cpp or vendor/, they only cost turns.
 
 ## Constraints and promises
@@ -83,7 +89,7 @@ Check everything the statement says: line layout, token counts, every numeric ra
 Keep validation linear on the largest input. Use std::set/unordered_set, sort or your own small DSU/BFS when the task needs more than io.tree's structural checks. Generated inputs must satisfy all promises and stay within statement size/time limits. The harness bounds each generation to 2 seconds and 16 MiB, and generation's ensure retries are bounded.
 
 ## Profiles (implemented by GeneratorIO, not redeclared by you)
-The binary always exposes boundary_min, boundary_max, degenerate, tiny, small, random, max_size. Sizes use io.size so the harness can scale them safely. boundary profiles choose endpoints and nudge one operation by seed; degenerate arrays repeat values and trees are paths/stars; tiny uses tiny sizes/values; small uses small sizes/moderate values; random samples declared ranges with moderate sizes; max_size uses upper bounds. All randomness is seeded jngen. Your ranges and construction must give useful seed variety and max_size must be survivable by the author's solution within its limits.
+The binary always exposes boundary_min, boundary_max, degenerate, tiny, small, random, max_size. Sizes use io.size so the harness can scale them safely. boundary profiles choose endpoints and nudge one operation by seed; degenerate arrays repeat values and trees are paths/stars; tiny uses tiny sizes/values; small uses small sizes/moderate values; random samples declared ranges with moderate sizes; max_size uses upper bounds. All randomness is seeded jngen. Your ranges and construction must give useful seed variety: the floor requires every one of five seeds of random, small and max_size to differ, because a generator that covers only a few shapes starves the fuzzer that draws from it. max_size must be survivable by the author's solution within its limits.
 
 ## Working directory
 - correct.EXT and ./correct.sh: author's solution and its launcher. Its reader is a format hint, never a constraint oracle.

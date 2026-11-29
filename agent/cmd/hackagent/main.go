@@ -228,7 +228,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	arbiterSpecs := fs.Bool("arbiter-specs", false, "add an LLM reviewer after the C++ spec mechanical floor (2026-11-29: 1.8M input tokens over 10 tasks, zero rejections, two reviews never reached a verdict)")
 	specAttempts := fs.Int("spec-attempts", 3, "full writer/floor attempts per mandatory C++ spec synthesis")
 	useFuzz := fs.Bool("fuzz", true, "run the harness-side fuzzer per task over the spec's profiles, token-free, before and alongside the model")
-	fuzzMax := fs.Int("fuzz-max", 300, "generated inputs per task the fuzzer may draw")
+	fuzzMax := fs.Int("fuzz-max", 0, "generated inputs per task the fuzzer may draw; 0 means unbounded, the fuzzer runs on spare runner slots until its profiles are exhausted, every pair is proven or the pair budget elapses")
 	fuzzHead := fs.Duration("fuzz-head-start", 90*time.Second, "how long a task's pair workers wait for the fuzzer before their first model call")
 	slots := fs.Int("slots", 0, "runner slots shared by gate checks, 0 means NumCPU-1")
 	modelSlots := fs.Int("model-slots", 2, "slots reserved for model-assisted gate checks; the fuzzer only uses slots beyond these")
@@ -314,7 +314,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err := os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755); err != nil {
 		return err
 	}
-	gate := &verify.Gate{Runner: local, MinMargin: 1.4}
+	gate := &verify.Gate{Runner: local, MinMargin: verify.MinMarginFromEnv()}
 	gate.AlreadyProven = func(taskID int, target string) bool {
 		return lifecycle != nil && lifecycle.IsSolved(taskID, target)
 	}
@@ -476,7 +476,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	var fuzzer *fuzz.Fuzzer
 	if *useFuzz {
 		fuzzer = &fuzz.Fuzzer{Spec: specs, Gate: gate, Store: st, Sched: scheduler, WorkDir: workDir,
-			MaxInputs: *fuzzMax, HeadStart: *fuzzHead, Resynth: specs.Resynth, Logf: log.Printf,
+			MaxInputs: *fuzzMax, MaxWall: *budget, HeadStart: *fuzzHead, Resynth: specs.Resynth, Logf: log.Printf,
 			Solved: func(taskID int, target string) bool {
 				return lifecycle != nil && lifecycle.IsSolved(taskID, target)
 			}}
@@ -546,8 +546,10 @@ func cmdRun(ctx context.Context, args []string) error {
 		}(j)
 	}
 	wg.Wait()
-	stopFuzz()
+	// The model workers are done; the fuzzer keeps the spare slots busy on
+	// the pairs that are still open until its own bounds end it.
 	fuzzWG.Wait()
+	stopFuzz()
 
 	fuzzProofs := 0
 	if fuzzer != nil {
@@ -829,7 +831,7 @@ func cmdGate(ctx context.Context, args []string) error {
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
 	ss := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
-	gate := &verify.Gate{Runner: local, MinMargin: 1.4, CheckerFor: synth.Cached,
+	gate := &verify.Gate{Runner: local, MinMargin: verify.MinMarginFromEnv(), CheckerFor: synth.Cached,
 		ValidatorFor: ss.Cached, Validate: spec.Validate}
 	var st *store.Store
 	if *keep {
@@ -1177,7 +1179,7 @@ func cmdRecheck(ctx context.Context, args []string) error {
 		if len(sel) > 0 && !sel[t.ID] {
 			continue
 		}
-		gate := &verify.Gate{Runner: local, MinMargin: 1.4, CheckerFor: synth.Cached}
+		gate := &verify.Gate{Runner: local, MinMargin: verify.MinMarginFromEnv(), CheckerFor: synth.Cached}
 		ss := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
 		gate.ValidatorFor, gate.Validate = ss.Cached, spec.Validate
 		if gate.ValidatorFor(t) == "" {

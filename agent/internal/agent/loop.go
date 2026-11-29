@@ -266,32 +266,112 @@ type Call struct {
 func parseCalls(reply string) ([]Call, bool) {
 	calls := parseNativeCalls(reply)
 	for _, raw := range toolBlocks(reply) {
-		var loose map[string]any
-		if err := json.Unmarshal([]byte(raw), &loose); err != nil {
-			repaired := balanceBraces(trimTrailingCommas(raw))
-			if err2 := json.Unmarshal([]byte(repaired), &loose); err2 != nil {
-				continue
+		for _, obj := range decodeBlock(raw) {
+			if c, ok := callFromObject(obj); ok {
+				calls = append(calls, c)
 			}
 		}
-		c := Call{Tool: str(loose["tool"])}
-		if c.Tool == "" {
-			continue
-		}
-		switch a := loose["args"].(type) {
-		case map[string]any:
-			c.Args = a
-		default:
-			// No args object: every other top-level key is an argument.
-			c.Args = map[string]any{}
-			for k, v := range loose {
-				if k != "tool" && k != "args" {
-					c.Args[k] = v
-				}
-			}
-		}
-		calls = append(calls, c)
 	}
 	return calls, len(calls) > 0
+}
+
+// decodeBlock turns the text of one tool fence into JSON objects, trying the
+// shapes models actually emit: a plain object, an array of objects, a block
+// whose quotes were escaped as if it sat inside a JSON string, and any of
+// those with trailing commas, missing closers or stray closers.
+func decodeBlock(raw string) []map[string]any {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if objs := decodeJSONObjects(raw); objs != nil {
+		return objs
+	}
+	repaired := balanceBraces(trimTrailingCommas(trimStrayClosers(raw)))
+	if objs := decodeJSONObjects(repaired); objs != nil {
+		return objs
+	}
+	// {\"tool\":\"bash\",...}: the block is a JSON string's content.
+	if strings.Contains(raw, `\"`) {
+		var unescaped string
+		if err := json.Unmarshal([]byte(`"`+strings.ReplaceAll(raw, "\n", `\n`)+`"`), &unescaped); err == nil && unescaped != raw {
+			return decodeBlock(unescaped)
+		}
+	}
+	return nil
+}
+
+// decodeJSONObjects reads an object or an array of objects; nil when the text
+// is neither.
+func decodeJSONObjects(s string) []map[string]any {
+	var one map[string]any
+	if err := json.Unmarshal([]byte(s), &one); err == nil {
+		return []map[string]any{one}
+	}
+	var many []map[string]any
+	if err := json.Unmarshal([]byte(s), &many); err == nil && len(many) > 0 {
+		return many
+	}
+	return nil
+}
+
+// trimStrayClosers drops closing braces and brackets past the point where
+// every opener is matched: a "}}]" after a complete object is a typo, not
+// structure.
+func trimStrayClosers(s string) string {
+	depth := 0
+	inStr, esc := false, false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			switch {
+			case esc:
+				esc = false
+			case ch == '\\':
+				esc = true
+			case ch == '"':
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return s[:i+1]
+			}
+			if depth < 0 {
+				return s[:i]
+			}
+		}
+	}
+	return s
+}
+
+// callFromObject reads {"tool":..., "args":{...}} and the flattened
+// {"tool":..., "path":..., "content":...} that models fall into and then
+// repeat verbatim when it is refused.
+func callFromObject(loose map[string]any) (Call, bool) {
+	c := Call{Tool: str(loose["tool"])}
+	if c.Tool == "" {
+		return Call{}, false
+	}
+	switch a := loose["args"].(type) {
+	case map[string]any:
+		c.Args = a
+	default:
+		c.Args = map[string]any{}
+		for k, v := range loose {
+			if k != "tool" && k != "args" {
+				c.Args[k] = v
+			}
+		}
+	}
+	return c, true
 }
 
 // parseNativeCalls reads the markup DeepSeek emits when it decides to use its

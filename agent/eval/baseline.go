@@ -63,7 +63,7 @@ func main() {
 	local := runner.NewLocal(filepath.Join(*dir, "build"), os.TempDir())
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
 	specs := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
-	gate := &verify.Gate{Runner: local, MinMargin: 1.4, CheckerFor: synth.Cached,
+	gate := &verify.Gate{Runner: local, MinMargin: verify.MinMarginFromEnv(), CheckerFor: synth.Cached,
 		ValidatorFor: specs.Cached, Validate: spec.Validate}
 
 	sel := map[int]bool{}

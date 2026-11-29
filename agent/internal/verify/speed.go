@@ -90,3 +90,17 @@ func ratios() map[string]float64 {
 	}
 	return out
 }
+
+// MinMarginFromEnv is the floor the CLI puts under the calibrated margin,
+// HACK_MIN_MARGIN, default 0: the per-language calibration already carries a
+// 1.5 safety factor, and a uniform 1.4 floor silently demanded more than twice
+// the calibrated C++ margin, rejecting inputs the judge had accepted as TL
+// (3-2 at a local margin of 1.26 against a calibrated 0.65).
+func MinMarginFromEnv() float64 {
+	if v := os.Getenv("HACK_MIN_MARGIN"); v != "" {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && f >= 0 {
+			return f
+		}
+	}
+	return 0
+}
