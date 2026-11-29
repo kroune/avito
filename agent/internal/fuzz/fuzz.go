@@ -390,6 +390,20 @@ func (f *Fuzzer) gateAll(ctx context.Context, t model.Task, st *Status, profile 
 				cand.Evidence.TargetVerdict, cand.Evidence.Margin, cand.InputBytes)
 			continue
 		}
+		if ver.Fallback {
+			cand := f.Store.KeepInput(t.ID, target.Name, ver.Candidate)
+			cand.Strategy = "fuzz:" + profile
+			cand.Artifact = "fuzz"
+			cand.Accepted = false
+			cand.Fallback = true
+			cand.Reject = "fallback: " + cand.Notes
+			cand.Hypothesis = fmt.Sprintf("fuzzer profile %s seed %d", profile, seed)
+			cand.CreatedAt = time.Now()
+			if kept, err := f.Store.KeepFallback(cand); err == nil && kept {
+				f.logf("[%d-%s] FALLBACK kept by fuzz:%s seed %d: %s",
+					t.ID, strings.TrimPrefix(target.Name, fmt.Sprintf("%d-", t.ID)), profile, seed, cand.Notes)
+			}
+		}
 		if ev.TargetVerdict == model.VerdictOK || ev.TargetVerdict == model.VerdictWA {
 			// Same answer, or a difference the checker did not confirm.
 			st.mu.Lock()

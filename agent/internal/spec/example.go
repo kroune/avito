@@ -31,3 +31,9 @@ var wideSpec string
 
 //go:embed testdata/random_size.cpp
 var randomSizeSpec string
+
+// recipesSpec is the constructive permutation and connected-graph code quoted
+// in the writer's system prompt, kept compiling and round-tripping by test.
+//
+//go:embed testdata/recipes.cpp
+var recipesSpec string

@@ -17,9 +17,18 @@ type AttemptReport struct {
 	TargetVerdict model.Verdict
 	CPUMs         int64
 	TLMS          int
-	StdoutDiff    string
-	StderrTail    string
-	Rejected      string
+	// TLNeedMS is the local CPU time a timeout verdict needs on this target
+	// (the per-language margin times the kill threshold); zero when unknown.
+	TLNeedMS   int64
+	StdoutDiff string
+	StderrTail string
+	// Rejected names a gate refusal before the target was judged: bad bytes,
+	// a statement violation, a reference failure. The input was not a valid
+	// test and the idea was not measured.
+	Rejected string
+	// Outcome names why a valid input that both programs ran was not a hit:
+	// same answer, checker accepted the target, timeout margin too small.
+	Outcome string
 	// Sanitizer holds what ASan/UBSan reported when the target ran on this
 	// input under instrumentation: undefined behaviour that the judge's plain
 	// build turns into a wrong answer or a crash only sometimes.
@@ -38,8 +47,8 @@ func Feedback(round int, attempts []AttemptReport, notes string) string {
 	b.Grow(512 + 256*len(attempts))
 
 	fmt.Fprintf(&b, "# Round %d verification\n\n", round)
-	fmt.Fprintf(&b, "%d %s, %d %s. Kill threshold %d ms CPU, intended limit %d ms.\n\n",
-		len(attempts), attemptsWord(len(attempts)), hits, hitsWord(hits), tlMS, DefaultTimeMS)
+	fmt.Fprintf(&b, "%d %s, %d %s. Kill threshold %d ms CPU.\n\n",
+		len(attempts), attemptsWord(len(attempts)), hits, hitsWord(hits), tlMS)
 
 	for i, a := range attempts {
 		fmt.Fprintf(&b, "%d. %s | strategy %s | input %s\n",
@@ -48,6 +57,9 @@ func Feedback(round int, attempts []AttemptReport, notes string) string {
 			verdictLabel(a.RefVerdict), verdictLabel(a.TargetVerdict))
 		if a.Rejected == "" {
 			fmt.Fprintf(&b, "   %s\n", cpuLine(a, tlMS))
+			if o := strings.TrimSpace(a.Outcome); o != "" {
+				fmt.Fprintf(&b, "   outcome: %s\n", o)
+			}
 		} else {
 			fmt.Fprintf(&b, "   rejected by the gate: %s\n", strings.TrimSpace(a.Rejected))
 		}
@@ -94,12 +106,12 @@ func thresholdOf(attempts []AttemptReport) int {
 	return DefaultTLMS
 }
 
-// countHits counts attempts that are real hits: the reference ran cleanly and
-// the target did not.
+// countHits counts attempts that are real hits: the reference ran cleanly,
+// the target did not, and the gate recorded no outcome against it.
 func countHits(attempts []AttemptReport) int {
 	n := 0
 	for _, a := range attempts {
-		if a.Rejected != "" {
+		if a.Rejected != "" || a.Outcome != "" {
 			continue
 		}
 		if a.RefVerdict == model.VerdictOK && a.TargetVerdict.Fails() {
@@ -121,7 +133,7 @@ func whatToChange(attempts []AttemptReport) []string {
 	}
 
 	var out []string
-	var rejected, refBad, survived []AttemptReport
+	var rejected, refBad, survived, shortTL, checkerOK []AttemptReport
 	var hits []int
 	for i, a := range attempts {
 		switch {
@@ -129,8 +141,12 @@ func whatToChange(attempts []AttemptReport) []string {
 			rejected = append(rejected, a)
 		case a.RefVerdict != model.VerdictOK:
 			refBad = append(refBad, a)
-		case a.TargetVerdict.Fails():
+		case a.Outcome == "" && a.TargetVerdict.Fails():
 			hits = append(hits, i+1)
+		case a.TargetVerdict == model.VerdictTL:
+			shortTL = append(shortTL, a)
+		case strings.Contains(a.Outcome, "checker accepts"):
+			checkerOK = append(checkerOK, a)
 		default:
 			survived = append(survived, a)
 		}
@@ -152,15 +168,30 @@ func whatToChange(attempts []AttemptReport) []string {
 		out = append(out, fmt.Sprintf("The reference solution did not finish cleanly on %s (it reported %s, first on %s). Those inputs are invalid rather than promising: stay inside the stated constraints and keep the case small enough for the reference to survive.",
 			countPhrase(len(refBad), "attempt"), verdictLabel(worst.RefVerdict), orDash(worst.Artifact)))
 	}
+	if len(shortTL) > 0 {
+		a := shortTL[0]
+		need := a.TLNeedMS
+		if need <= 0 {
+			need = int64(tlMS)
+		}
+		out = append(out, fmt.Sprintf("The target was killed on %s but only after %s of CPU; a timeout verdict here needs at least %s measured locally, because the judge's machine is faster. Keep the shape that is slow and make it bigger or more adversarial, up to the statement's maximum.",
+			orDash(a.Artifact), humanMS(a.CPUMs), humanMS(need)))
+	}
+	if len(checkerOK) > 0 {
+		out = append(out, fmt.Sprintf("On %s the target's answer differs from the reference but the task's checker accepts it, so it is a valid alternative answer, not a bug. A hit on this task needs an answer the checker rejects, a crash, or a timeout.",
+			countPhrase(len(checkerOK), "attempt")))
+	}
 	if len(survived) > 0 {
 		biggest := 0
 		var slowest int64
+		var slowestNeed int64
 		for _, a := range survived {
 			if a.InputBytes > biggest {
 				biggest = a.InputBytes
 			}
 			if a.CPUMs > slowest {
 				slowest = a.CPUMs
+				slowestNeed = a.TLNeedMS
 			}
 		}
 		if biggest < 1000 {
@@ -169,7 +200,11 @@ func whatToChange(attempts []AttemptReport) []string {
 			out = append(out, "The target answered correctly on inputs up to "+humanBytes(biggest)+". Either the bug needs a different structure, or this is a time problem and the input must grow toward the maximum the statement allows.")
 		}
 		if p := percentOf(slowest, tlMS); p >= 25 {
-			out = append(out, fmt.Sprintf("The target already spends %s of the %d ms kill threshold on the biggest case, so size is producing time: keep the shape and push the parameters to their stated maximum.", humanMS(slowest), tlMS))
+			need := slowestNeed
+			if need <= 0 {
+				need = int64(tlMS)
+			}
+			out = append(out, fmt.Sprintf("The target already spends %s of the %d ms kill threshold on the biggest case, so size is producing time: keep the shape and push the parameters to their stated maximum. A timeout verdict needs at least %s of local CPU.", humanMS(slowest), tlMS, humanMS(need)))
 		}
 	}
 	if len(out) == 0 {

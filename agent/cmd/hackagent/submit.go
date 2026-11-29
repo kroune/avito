@@ -45,7 +45,7 @@ func cmdSubmit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	service, err := submit.New(submit.Config{Server: *server, Token: token, InputDir: *out, StateDir: stateDir})
+	service, err := submit.New(submit.Config{Server: *server, Token: token, InputDir: *out, StateDir: stateDir, AllowHTTP: allowHTTPSubmit()})
 	if err != nil {
 		return err
 	}
@@ -121,6 +121,24 @@ func prepareSubmissionInputs(st *store.Store, out string, view submit.QueueState
 	if err != nil {
 		return err
 	}
+	// A pair whose model attack has ended without a proof is allowed its best
+	// near miss. While the attack is still running, only proofs go out, so a
+	// fallback never pre-empts a proof that may arrive a minute later.
+	fallbacks, err := st.Fallbacks()
+	if err != nil {
+		return err
+	}
+	hasProof := map[string]bool{}
+	for _, c := range all {
+		hasProof[model.SubmissionPair(c.TaskID, c.Target)] = true
+	}
+	for _, c := range fallbacks {
+		pair := model.SubmissionPair(c.TaskID, c.Target)
+		if hasProof[pair] || !st.Finished(c.TaskID, c.Target) {
+			continue
+		}
+		all = append(all, c)
+	}
 	byPair := map[string][]submissionCandidate{}
 	for _, c := range all {
 		raw, err := os.ReadFile(c.InputPath)
@@ -191,6 +209,12 @@ func submissionServerFromEnv() string {
 		return server
 	}
 	return defaultSubmissionServer
+}
+
+// allowHTTPSubmit permits plaintext HTTP submission endpoints, which only a
+// local rehearsal against `judge -serve` needs. Production stays HTTPS-only.
+func allowHTTPSubmit() bool {
+	return os.Getenv("HACK_SUBMIT_ALLOW_HTTP") == "1"
 }
 
 func submissionToken() (string, error) {

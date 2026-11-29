@@ -62,11 +62,24 @@ type Synth struct {
 	// MaxAttempts bounds complete writer/floor attempts, default 3.
 	MaxAttempts int
 	Arbiter     synth.Arbiter
-	LastResult  synth.Result
+	// LastResult is the outcome of the most recent synthesis of any task. It
+	// is shared, so concurrent Ensure callers must use Result instead.
+	LastResult synth.Result
 
 	taskLocks    sync.Map // task ID -> *sync.Mutex, serialises live replacement
 	failureLocks sync.Map // task ID -> *sync.Mutex, serialises JSONL appends
 	resultMu     sync.Mutex
+	results      sync.Map // task ID -> synth.Result of the latest synthesis
+}
+
+// Result returns the outcome of the latest synthesis of one task. It is safe
+// under concurrent Ensure calls for distinct tasks, unlike LastResult.
+func (s *Synth) Result(taskID int) (synth.Result, bool) {
+	v, ok := s.results.Load(taskID)
+	if !ok {
+		return synth.Result{}, false
+	}
+	return v.(synth.Result), true
 }
 
 // Failure is one recorded rejection or runtime diagnosis of a spec.
@@ -213,6 +226,7 @@ func (s *Synth) synthesiseLocked(ctx context.Context, t model.Task, current *Fai
 	s.resultMu.Lock()
 	s.LastResult = res
 	s.resultMu.Unlock()
+	s.results.Store(t.ID, res)
 	for i, rej := range res.Rejections {
 		switch {
 		case strings.HasPrefix(rej, "case arbiter"):

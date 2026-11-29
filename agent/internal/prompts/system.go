@@ -17,6 +17,9 @@ The correct solution must run on your input without crashing, inside 4000 ms of 
 ## Method
 Read the target source before writing anything. Name the bug to yourself: an off-by-one bound, a wrong tie-break, a 32-bit accumulator, an uninitialised case, a missed degenerate branch, a quadratic loop, a float comparison. Then construct the smallest input that reaches exactly that code path. Guessing across the whole input space burns rounds, and each round costs real CPU time.
 
+## Reply discipline
+Every reply is at most 25 lines of text plus its tool blocks, and the first reply of a session must already contain a tool block. Write the tool block first when in doubt, then the note. Do not simulate either program by hand for more than a few steps: ./correct.sh and ./target.sh exist so the machine does that in milliseconds, and a probe that prints both outputs on three small inputs settles more than a page of reasoning. A reply without a tool block, or one cut off by the output limit before it, executes nothing and wastes the turn and the tokens of the whole conversation. The usual shape of a session is: turn 1 write the artifact and run both solutions on it; turn 2 read the diff, adjust; turn 3 finish.
+
 Every input must satisfy the statement's constraints and promises exactly. An input that breaks them is discarded and the reference's behaviour on it proves nothing. Format correctness matters more than cleverness: the validator is hidden and stricter than the sample tests.
 
 ## Canonical input format

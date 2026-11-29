@@ -33,6 +33,15 @@ type Loop struct {
 	MaxTurns       int           // tool turns per Step, default 10
 	MaxWall        time.Duration // wall clock per Step, default 6 minutes
 	MaxResultChars int           // truncation of tool output, default 6000
+	// MaxCallsPerTurn bounds the tool calls executed from one reply; the
+	// rest are reported as skipped. Default 8. A reply with dozens of bash
+	// blocks once produced a 241k-character result that was then re-sent on
+	// every later turn.
+	MaxCallsPerTurn int
+	// MaxTurnResultChars bounds the combined rendered results of one turn,
+	// default 3 × MaxResultChars. Results past the budget are replaced by a
+	// one-line notice.
+	MaxTurnResultChars int
 	// MaxInputTokens stops a Step once the session has consumed this many
 	// input tokens in total; zero means unlimited. Near the cap the model is
 	// told to finish so the work done so far is not lost.
@@ -77,6 +86,12 @@ func NewSession(l *Loop, system, first string) *Session {
 	}
 	if l.MaxResultChars <= 0 {
 		l.MaxResultChars = 6000
+	}
+	if l.MaxCallsPerTurn <= 0 {
+		l.MaxCallsPerTurn = 8
+	}
+	if l.MaxTurnResultChars <= 0 {
+		l.MaxTurnResultChars = 3 * l.MaxResultChars
 	}
 	s := &Session{
 		l: l,
@@ -133,6 +148,9 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 		s.used.InputTokens += resp.Usage.InputTokens
 		s.used.OutputTokens += resp.Usage.OutputTokens
 		s.msgs = append(s.msgs, llm.Message{Role: "assistant", Content: resp.Content})
+		if resp.Reasoning != "" {
+			s.l.hook("reasoning", resp.Reasoning)
+		}
 		s.l.hook("assistant", resp.Content)
 		s.logf("assistant turn %d: %d bytes out", turn, len(resp.Content))
 
@@ -152,17 +170,44 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 			if resp.Raw != "" {
 				s.l.hook("raw", truncateRaw(resp.Raw, 4000))
 			}
-			s.msgs = append(s.msgs, llm.Message{Role: "user", Content: hintMissingBlock()})
-			s.l.hook("result", hintMissingBlock())
+			hint := hintMissingBlock()
+			switch {
+			case resp.FinishReason == "length":
+				// The reply was cut by max_tokens before any tool block. Re-sending
+				// the whole truncated analysis on every later turn is what made
+				// such sessions cost 60k+ input tokens for nothing, so the history
+				// keeps only its head, and the nudge says what happened.
+				s.msgs[len(s.msgs)-1].Content = compressTruncated(resp.Content, truncatedKeepChars)
+				hint = hintTruncated()
+				s.logf("assistant turn %d: cut off by the output limit before a tool block", turn)
+			case len(toolBlocks(resp.Content)) > 0:
+				// A fence was there, its JSON was not: say so, or the model
+				// repeats the same broken block on every remaining turn.
+				hint = hintBadJSON(toolBlocks(resp.Content)[0])
+				s.logf("assistant turn %d: tool block with unparseable JSON", turn)
+			case len(resp.Content) > truncatedKeepChars*4:
+				// A long analysis that simply never reached a tool block costs
+				// the same as a truncated one on every later turn.
+				s.msgs[len(s.msgs)-1].Content = compressTruncated(resp.Content, truncatedKeepChars)
+				hint = hintTruncated()
+				s.logf("assistant turn %d: %d bytes of prose and no tool block", turn, len(resp.Content))
+			}
+			s.msgs = append(s.msgs, llm.Message{Role: "user", Content: hint})
+			s.l.hook("result", hint)
 			continue
 		}
 		var results []string
-		for _, c := range calls {
+		skipped := 0
+		for i, c := range calls {
 			if c.Tool == "finish" {
 				ev.Finished = true
 				ev.Notes = str(c.Args["notes"])
 				ev.Artifact = str(c.Args["artifact"])
 				return ev, nil
+			}
+			if i >= s.l.MaxCallsPerTurn {
+				skipped++
+				continue
 			}
 			out, err := s.exec(ctx, c)
 			if err != nil {
@@ -170,6 +215,11 @@ func (s *Session) Step(ctx context.Context) (Event, error) {
 			}
 			results = append(results, fmt.Sprintf("[%s] %s", c.Tool, truncate(out, s.l.MaxResultChars)))
 		}
+		if skipped > 0 {
+			results = append(results, fmt.Sprintf("[harness] only the first %d tool calls of a reply run; %d more were ignored. Batch less and check results before continuing.",
+				s.l.MaxCallsPerTurn, skipped))
+		}
+		results = capResults(results, s.l.MaxTurnResultChars)
 		nearCap := s.l.MaxInputTokens > 0 && s.used.InputTokens >= s.l.MaxInputTokens*4/5
 		rendered := renderResults(results, turn+1, s.l.MaxTurns, nearCap)
 		s.msgs = append(s.msgs, llm.Message{Role: "user", Content: rendered})
@@ -210,27 +260,34 @@ type Call struct {
 }
 
 // parseCalls extracts every ```tool fenced block from a reply. It is tolerant of
-// surrounding prose and of a trailing comma in the JSON object.
+// surrounding prose, of a trailing comma in the JSON object, and of the
+// flattened shape {"tool":"write","path":...,"content":...} that models fall
+// into and then repeat verbatim when it is refused.
 func parseCalls(reply string) ([]Call, bool) {
 	calls := parseNativeCalls(reply)
 	for _, raw := range toolBlocks(reply) {
-		var c Call
-		if err := json.Unmarshal([]byte(raw), &c); err != nil {
-			var loose map[string]any
+		var loose map[string]any
+		if err := json.Unmarshal([]byte(raw), &loose); err != nil {
 			repaired := balanceBraces(trimTrailingCommas(raw))
 			if err2 := json.Unmarshal([]byte(repaired), &loose); err2 != nil {
 				continue
 			}
-			c.Tool = str(loose["tool"])
-			if a, ok := loose["args"].(map[string]any); ok {
-				c.Args = a
-			}
 		}
+		c := Call{Tool: str(loose["tool"])}
 		if c.Tool == "" {
 			continue
 		}
-		if c.Args == nil {
+		switch a := loose["args"].(type) {
+		case map[string]any:
+			c.Args = a
+		default:
+			// No args object: every other top-level key is an argument.
 			c.Args = map[string]any{}
+			for k, v := range loose {
+				if k != "tool" && k != "args" {
+					c.Args[k] = v
+				}
+			}
 		}
 		calls = append(calls, c)
 	}
@@ -429,6 +486,66 @@ func hintMissingBlock() string {
 		"```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1)\"}}\n```\n\n" +
 		"When the artifact is ready, call finish:\n\n" +
 		"```tool\n{\"tool\":\"finish\",\"args\":{\"notes\":\"why this should work\",\"artifact\":\"gen.py\"}}\n```"
+}
+
+// truncatedKeepChars is how much of a reply cut by the output limit stays in
+// the conversation: enough to keep the thread of the analysis, not the whole
+// derivation.
+const truncatedKeepChars = 1800
+
+// hintTruncated follows a reply that hit max_tokens before any tool block.
+func hintTruncated() string {
+	return "Your reply hit the output length limit before any ```tool block, so nothing was executed, and only its beginning was kept in this conversation.\n\n" +
+		"Do not restart the analysis. In at most 15 lines state the bug and the input that reaches it, then act: write the artifact (a generator or a literal case) and run both solutions on it with bash. " +
+		"Simulating the program by hand in text is slower and less reliable than running it. Every reply must end with a ```tool block."
+}
+
+// hintBadJSON follows a reply whose tool fence did not hold a JSON object the
+// loop could read. The head of the offending text is quoted so the model
+// fixes that block rather than re-emitting it.
+func hintBadJSON(block string) string {
+	head := strings.Join(strings.Fields(block), " ")
+	if len(head) > 160 {
+		head = head[:160] + "…"
+	}
+	return "Your ```tool block was not valid JSON, so nothing was executed. It began: " + head + "\n\n" +
+		"Each block holds exactly one JSON object on one line: {\"tool\":NAME,\"args\":{...}}. " +
+		"Inside content and cmd strings every newline is \\n and every double quote is \\\", with no raw line breaks. " +
+		"For a long file, write it with the write tool rather than a shell heredoc. Resend the corrected block now."
+}
+
+// compressTruncated keeps the head of a cut-off reply and says what was dropped.
+func compressTruncated(s string, keep int) string {
+	if len(s) <= keep {
+		return s
+	}
+	return s[:keep] + fmt.Sprintf("\n[... reply cut off by the output limit; %d characters of analysis dropped from the conversation ...]", len(s)-keep)
+}
+
+// capResults bounds the combined size of one turn's rendered results. The
+// per-call truncation alone does not protect the context: forty calls of
+// 3500 characters each are still 140k characters re-sent on every later turn.
+func capResults(results []string, budget int) []string {
+	if budget <= 0 {
+		return results
+	}
+	used := 0
+	for i, r := range results {
+		if used+len(r) <= budget {
+			used += len(r)
+			continue
+		}
+		left := budget - used
+		if left > 200 {
+			results[i] = truncate(r, left)
+			used = budget
+			continue
+		}
+		dropped := len(results) - i
+		results = append(results[:i], fmt.Sprintf("[harness] %d result(s) omitted: this turn's output budget of %d characters is spent. Run fewer commands per reply and filter their output.", dropped, budget))
+		break
+	}
+	return results
 }
 
 func str(v any) string {

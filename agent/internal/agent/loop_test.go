@@ -20,6 +20,7 @@ func TestParseCalls(t *testing.T) {
 		{"trailing comma", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"ls\",},}\n```", 1, "bash"},
 		{"missing closing brace", "```tool\n{\"tool\":\"bash\",\"args\":{\"cmd\":\"python3 correct.py < case.txt\"}\n```", 1, "bash"},
 		{"missing two braces", "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"a.py\",\"content\":\"x = {1: 2}\"\n```", 1, "write"},
+		{"flattened args", "```tool\n{\"tool\":\"write\",\"path\":\"gen.py\",\"content\":\"print(1)\"}\n```", 1, "write"},
 		{"none", "I have no idea what to do.", 0, ""},
 		{"bad json", "```tool\nnot json at all\n```", 0, ""},
 	}
@@ -131,5 +132,41 @@ func TestParseCallsAcceptsDeepSeekNativeMarkup(t *testing.T) {
 	}
 	if calls[1].Tool != "write" || calls[1].Args["path"] != "v.py" || calls[1].Args["content"] != "import sys\nprint(1)\n" {
 		t.Fatalf("write call %+v", calls[1])
+	}
+}
+
+func TestCompressTruncatedKeepsHeadOnly(t *testing.T) {
+	long := strings.Repeat("analysis ", 1000)
+	got := compressTruncated(long, 100)
+	if !strings.HasPrefix(got, long[:100]) || !strings.Contains(got, "cut off by the output limit") || len(got) > 300 {
+		t.Fatalf("bad compression: %d chars, %q", len(got), got[:120])
+	}
+	if compressTruncated("short", 100) != "short" {
+		t.Fatal("short replies must be untouched")
+	}
+}
+
+func TestCapResultsBoundsTheTurn(t *testing.T) {
+	results := []string{strings.Repeat("a", 500), strings.Repeat("b", 500), strings.Repeat("c", 500), strings.Repeat("d", 500)}
+	got := capResults(results, 1300)
+	total := 0
+	for _, r := range got {
+		total += len(r)
+	}
+	if len(got) != 4 || total > 1300+200 {
+		t.Fatalf("capped to %d results, %d chars", len(got), total)
+	}
+	if !strings.Contains(got[3], "omitted") && !strings.Contains(got[2], "truncated") {
+		t.Fatalf("no notice about the cap: %q", got[len(got)-1][:80])
+	}
+	if got := capResults([]string{"x"}, 0); len(got) != 1 || got[0] != "x" {
+		t.Fatal("zero budget means unlimited")
+	}
+}
+
+func TestFlattenedArgsAreLifted(t *testing.T) {
+	calls, ok := parseCalls("```tool\n{\"tool\":\"write\",\"path\":\"gen.py\",\"content\":\"print(1)\"}\n```")
+	if !ok || len(calls) != 1 || calls[0].Args["path"] != "gen.py" || calls[0].Args["content"] != "print(1)" {
+		t.Fatalf("flattened args not lifted: %+v", calls)
 	}
 }

@@ -225,7 +225,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	useArbiter := fs.Bool("arbiter", true, "add an LLM reviewer to checker synthesis (the mechanical floor caught 0/10 planted bugs, the arbiter 6/10)")
 	noCross := fs.Bool("no-cross-gate", false, "do not try reference-accepted candidates against the task's other wrong solutions (ablation)")
 	onlyPending := fs.Bool("only-pending", true, "skip pairs only after a server HACKED verdict; local candidates do not close work")
-	arbiterSpecs := fs.Bool("arbiter-specs", true, "add an LLM reviewer after the C++ spec mechanical floor")
+	arbiterSpecs := fs.Bool("arbiter-specs", false, "add an LLM reviewer after the C++ spec mechanical floor (2026-11-29: 1.8M input tokens over 10 tasks, zero rejections, two reviews never reached a verdict)")
 	specAttempts := fs.Int("spec-attempts", 3, "full writer/floor attempts per mandatory C++ spec synthesis")
 	useFuzz := fs.Bool("fuzz", true, "run the harness-side fuzzer per task over the spec's profiles, token-free, before and alongside the model")
 	fuzzMax := fs.Int("fuzz-max", 300, "generated inputs per task the fuzzer may draw")
@@ -280,7 +280,7 @@ func cmdRun(ctx context.Context, args []string) error {
 			return err
 		}
 		service, err := submit.New(submit.Config{
-			Server: submissionServerFromEnv(), Token: token,
+			Server: submissionServerFromEnv(), Token: token, AllowHTTP: allowHTTPSubmit(),
 			InputDir: filepath.Join(runDir, "submit"), StateDir: filepath.Join(runDir, "submissions"),
 		})
 		if err != nil {
@@ -385,21 +385,38 @@ func cmdRun(ctx context.Context, args []string) error {
 	if *useArbiter {
 		synth.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
 	}
-	ensured := map[int]bool{}
+	var distinct, needChecker []model.Task
+	seen := map[int]bool{}
 	for _, j := range jobs {
-		if ensured[j.t.ID] || !checker.NeedsChecker(j.t) {
+		if seen[j.t.ID] {
 			continue
 		}
-		ensured[j.t.ID] = true
-		path, err := synth.Ensure(ctx, j.t)
-		switch {
-		case ctx.Err() != nil:
-			return ctx.Err()
-		case err != nil:
-			log.Printf("task %d: no checker, output differences stay unproven: %v", j.t.ID, err)
-		default:
-			log.Printf("task %d: checker %s", j.t.ID, path)
+		seen[j.t.ID] = true
+		distinct = append(distinct, j.t)
+		if checker.NeedsChecker(j.t) {
+			needChecker = append(needChecker, j.t)
 		}
+	}
+	// Each synthesis is one model session plus local runs, so tasks are
+	// synthesised concurrently, bounded by the worker count.
+	err = forEachTask(ctx, needChecker, *workers, func(ctx context.Context, t model.Task) error {
+		started := time.Now()
+		path, err := synth.Ensure(ctx, t)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			log.Printf("task %d: no checker, output differences stay unproven: %v", t.ID, err)
+		} else {
+			log.Printf("task %d: checker %s", t.ID, path)
+		}
+		if r, ok := synth.Result(t.ID); ok && r.Attempts > 0 {
+			logSynth("checker", t.ID, r, time.Since(started), err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	gate.CheckerFor = synth.Cached
 
@@ -410,24 +427,23 @@ func cmdRun(ctx context.Context, args []string) error {
 	if *arbiterSpecs {
 		specs.Arbiter = &arbiter.LLM{Client: client, Logf: log.Printf}
 	}
-	done := map[int]bool{}
-	for _, j := range jobs {
-		if done[j.t.ID] {
-			continue
-		}
-		done[j.t.ID] = true
+	err = forEachTask(ctx, distinct, *workers, func(ctx context.Context, t model.Task) error {
 		started := time.Now()
-		path, err := specs.Ensure(ctx, j.t)
+		path, err := specs.Ensure(ctx, t)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			return fmt.Errorf("task %d mandatory C++ spec: %w", j.t.ID, err)
+			return fmt.Errorf("task %d mandatory C++ spec: %w", t.ID, err)
 		}
-		log.Printf("task %d: spec %s", j.t.ID, path)
-		if specs.LastResult.Attempts > 0 {
-			logSynth("spec", j.t.ID, specs.LastResult, time.Since(started), nil)
+		log.Printf("task %d: spec %s", t.ID, path)
+		if r, ok := specs.Result(t.ID); ok && r.Attempts > 0 {
+			logSynth("spec", t.ID, r, time.Since(started), nil)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	gate.ValidatorFor = specs.Cached
 	gate.Validate = spec.Validate
@@ -714,6 +730,44 @@ func cmdChecker(ctx context.Context, args []string) error {
 	return nil
 }
 
+// forEachTask calls fn for every task concurrently, at most workers at once.
+// The first error cancels the context of the remaining calls and is returned;
+// a cancelled parent context takes precedence and yields ctx.Err().
+func forEachTask(ctx context.Context, tasks []model.Task, workers int, fn func(context.Context, model.Task) error) error {
+	if workers < 1 {
+		workers = 1
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	var once sync.Once
+	var first error
+	for _, t := range tasks {
+		wg.Add(1)
+		go func(t model.Task) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-runCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			if err := fn(runCtx, t); err != nil {
+				once.Do(func() {
+					first = err
+					cancel()
+				})
+			}
+		}(t)
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return first
+}
+
 // logSynth prints one comparable line per synthesis: attempts, cost of the
 // writer and of the arbiter, wall time and every rejection reason. This is the
 // row of the "mechanical floor vs floor plus arbiter" table.
@@ -885,7 +939,23 @@ func cmdReport(args []string) error {
 		}
 		fmt.Println()
 	}
-	fmt.Printf("total: %d/50 server hacks; %d/50 local candidates (%d by the fuzzer, %d by model strategies incl. cross-gate)\n\n", totalServer, total, totalFuzz, total-totalFuzz)
+	fmt.Printf("total: %d/50 server hacks; %d/50 local candidates (%d by the fuzzer, %d by model strategies incl. cross-gate)\n", totalServer, total, totalFuzz, total-totalFuzz)
+	if fbs, err := st.Fallbacks(); err == nil && len(fbs) > 0 {
+		byPair := map[string]model.Candidate{}
+		for _, c := range fbs {
+			k := model.SubmissionPair(c.TaskID, c.Target)
+			if cur, ok := byPair[k]; !ok || c.Score > cur.Score {
+				byPair[k] = c
+			}
+		}
+		fmt.Printf("near-miss fallbacks kept for %d pairs:", len(byPair))
+		for _, k := range sortedKeysC(byPair) {
+			c := byPair[k]
+			fmt.Printf(" %s(%s, %s)", k, c.Strategy, strings.TrimPrefix(c.Reject, "fallback: "))
+		}
+		fmt.Println()
+	}
+	fmt.Println()
 
 	// Contribution of each strategy and diagnosed bug class to local candidates,
 	// plus their cost. Only the server counters above are final hack results.
@@ -943,6 +1013,15 @@ func cmdReport(args []string) error {
 }
 
 func sortedKeys(m map[string]int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortedKeysC(m map[string]model.Candidate) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
@@ -1296,7 +1375,7 @@ func cmdJudge(ctx context.Context, args []string) error {
 
 	if *serve != "" {
 		srv := &judge.Server{Judge: j}
-		log.Printf("local judge on %s: POST /submissions (multipart field archive), GET /submissions/{id}", *serve)
+		log.Printf("local judge on %s: POST /submissions (multipart field archive), GET /submissions/{id}; POST/GET /api/v1/submissions for the submit client", *serve)
 		httpSrv := &http.Server{Addr: *serve, Handler: srv.Handler()}
 		go func() { <-ctx.Done(); httpSrv.Shutdown(context.Background()) }()
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {

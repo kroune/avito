@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -189,6 +190,26 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	o.logf("[%d-%s] triage: class=%s confidence=%s plan=%s hypothesis=%q",
 		t.ID, shortName(t.ID, target.Name), triage.BugClass, triage.Confidence, planNames(plan), triage.Hypothesis)
 	started := time.Now()
+	// A miss is recorded too: the error analysis needs to know what was
+	// tried, and the submission loop needs to know the attack is over before
+	// it may send a near-miss fallback for the pair.
+	recordMiss := func(reason string) {
+		_ = o.Store.Append(model.Candidate{
+			TaskID:     t.ID,
+			Target:     target.Name,
+			Strategy:   "none",
+			Accepted:   false,
+			Reject:     reason,
+			BugClass:   triage.BugClass,
+			Hypothesis: triage.Hypothesis,
+			TokensIn:   res.InTokens,
+			TokensOut:  res.OutTokens,
+			Attempts:   res.Attempts,
+			Strategies: len(plan),
+			ElapsedMS:  time.Since(started).Milliseconds(),
+			CreatedAt:  time.Now(),
+		})
+	}
 	for i, st := range plan {
 		if c, ok := o.provenMeanwhile(t, target); ok {
 			o.logf("[%d-%s] proven meanwhile via %s, %d strategies left untried", t.ID, shortName(t.ID, target.Name), c.Strategy, len(plan)-i)
@@ -197,6 +218,9 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 		}
 		if ctx.Err() != nil {
 			res.Err = ctx.Err()
+			if !res.CandidateReady {
+				recordMiss("pair budget exhausted: " + ctx.Err().Error())
+			}
 			return res
 		}
 		if o.PairTokens > 0 && res.InTokens >= o.PairTokens {
@@ -209,7 +233,7 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 		if o.PairTokens > 0 {
 			remaining = o.PairTokens - res.InTokens
 		}
-		out := o.runStrategy(ctx, t, target, st, remaining)
+		out := o.runStrategy(ctx, t, target, st, remaining, &triage)
 		cand, ok, attempts, rounds, err := out.cand, out.found, out.attempts, out.rounds, out.err
 		res.Attempts += attempts
 		res.Rounds += rounds
@@ -259,22 +283,7 @@ func RunPair(ctx context.Context, o *Options, t model.Task, target model.Solutio
 	}
 	o.logf("[%d-%s] nothing proven after %d attempts, %d strategies, %d/%d tokens",
 		t.ID, shortName(t.ID, target.Name), res.Attempts, len(plan), res.InTokens, res.OutTokens)
-	// A miss is recorded too: the error analysis needs to know what was tried.
-	_ = o.Store.Append(model.Candidate{
-		TaskID:     t.ID,
-		Target:     target.Name,
-		Strategy:   "none",
-		Accepted:   false,
-		Reject:     "no strategy produced a proven countertest",
-		BugClass:   triage.BugClass,
-		Hypothesis: triage.Hypothesis,
-		TokensIn:   res.InTokens,
-		TokensOut:  res.OutTokens,
-		Attempts:   res.Attempts,
-		Strategies: len(plan),
-		ElapsedMS:  time.Since(started).Milliseconds(),
-		CreatedAt:  time.Now(),
-	})
+	recordMiss("no strategy produced a proven countertest")
 	return res
 }
 
@@ -287,12 +296,12 @@ type strategyOutcome struct {
 	err      error
 }
 
-func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, tokenCap int) strategyOutcome {
-	cand, found, attempts, rounds, usage, err := o.runStrategyInner(ctx, t, target, st, tokenCap)
+func (o *Options) runStrategy(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, tokenCap int, tr *prompts.Triage) strategyOutcome {
+	cand, found, attempts, rounds, usage, err := o.runStrategyInner(ctx, t, target, st, tokenCap, tr)
 	return strategyOutcome{cand: cand, found: found, attempts: attempts, rounds: rounds, usage: usage, err: err}
 }
 
-func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, tokenCap int) (model.Candidate, bool, int, int, llm.Usage, error) {
+func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target model.Solution, st prompts.Strategy, tokenCap int, tr *prompts.Triage) (model.Candidate, bool, int, int, llm.Usage, error) {
 	dir := filepath.Join(o.WorkDir, fmt.Sprintf("%d-%s", t.ID, shortName(t.ID, target.Name)), st.Name)
 	var usage llm.Usage
 	ws, err := agent.NewWorkspace(dir)
@@ -331,7 +340,7 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 			return o.Lifecycle.Status(t.ID, target.Name)
 		},
 	}
-	sess := agent.NewSession(loop, prompts.System(), prompts.AttackWith(t, target, st, fz))
+	sess := agent.NewSession(loop, prompts.System(), prompts.AttackFull(t, target, st, fz, tr))
 
 	ev, err := sess.Step(ctx)
 	usage.InputTokens += ev.Usage.InputTokens
@@ -446,6 +455,8 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 		// scratch path.
 		if ver.Accepted {
 			ver.Candidate = o.persistInput(t, target, ver.Candidate)
+		} else if ver.Fallback {
+			o.storeFallback(t, target, st.Name, ver.Candidate)
 		}
 		if !o.NoCrossGate && ver.Candidate.Evidence.RefVerdict == model.VerdictOK {
 			o.crossGate(ctx, t, target, st, in, ws.Root)
@@ -458,8 +469,18 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 			TargetVerdict: ver.Candidate.Evidence.TargetVerdict,
 			CPUMs:         ver.Candidate.Evidence.TargetCPUMs,
 			TLMS:          tlmsOf(t),
+			TLNeedMS:      int64(math.Ceil(o.Gate.RequiredMargin(target.Lang) * float64(tlmsOf(t)))),
 			StdoutDiff:    ver.Candidate.Notes,
-			Rejected:      ver.Reason,
+		}
+		// A refusal before the target was judged (bytes, statement, reference)
+		// is a rejected input; a target that survived a valid input is an
+		// outcome. The model's next move differs completely between the two.
+		if !ver.Accepted {
+			if ver.Kind == verify.RejectTarget {
+				rep.Outcome = ver.Reason
+			} else {
+				rep.Rejected = ver.Reason
+			}
 		}
 		if ver.Accepted {
 			cand := ver.Candidate
@@ -478,8 +499,8 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 				}
 			}
 		}
-		o.logf("[%d-%s] attempt %s: ref=%s target=%s cpu=%dms accepted=%v reject=%q",
-			t.ID, shortName(t.ID, target.Name), rep.Artifact, rep.RefVerdict, rep.TargetVerdict, rep.CPUMs, false, rep.Rejected)
+		o.logf("[%d-%s] attempt %s: ref=%s target=%s cpu=%dms accepted=%v reject=%q outcome=%q",
+			t.ID, shortName(t.ID, target.Name), rep.Artifact, rep.RefVerdict, rep.TargetVerdict, rep.CPUMs, false, rep.Rejected, rep.Outcome)
 		reports = append(reports, rep)
 	}
 	return reports, model.Candidate{}, false
@@ -495,6 +516,25 @@ func (o *Options) maxSanitized() int {
 // persistInput keeps a stable copy of a winning input under the store.
 func (o *Options) persistInput(t model.Task, target model.Solution, cand model.Candidate) model.Candidate {
 	return o.Store.KeepInput(t.ID, target.Name, cand)
+}
+
+// storeFallback records a near-miss timeout as a non-accepted candidate. It
+// is submitted only when the pair ends with nothing proven.
+func (o *Options) storeFallback(t model.Task, target model.Solution, strategy string, cand model.Candidate) {
+	cand = o.persistInput(t, target, cand)
+	cand.Strategy = strategy
+	cand.Accepted = false
+	cand.Fallback = true
+	cand.Reject = "fallback: " + cand.Notes
+	cand.CreatedAt = time.Now()
+	kept, err := o.Store.KeepFallback(cand)
+	if err != nil {
+		o.logf("[%d-%s] fallback store: %v", t.ID, shortName(t.ID, target.Name), err)
+		return
+	}
+	if kept {
+		o.logf("[%d-%s] FALLBACK kept via %s: %s", t.ID, shortName(t.ID, target.Name), strategy, cand.Notes)
+	}
 }
 
 // provenMeanwhile reports a server HACKED observed by the lifecycle watcher.

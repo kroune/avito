@@ -134,8 +134,13 @@ type Candidate struct {
 	Evidence Evidence `json:"evidence"`
 	Score    float64  `json:"score"`
 	Accepted bool     `json:"accepted"`
-	Reject   string   `json:"reject,omitempty"`
-	Notes    string   `json:"notes,omitempty"`
+	// Fallback marks a near miss that is worth submitting only when the pair
+	// has no proof: a valid input on which the target's predicted judge time
+	// sits at the kill threshold but the local margin was not reached. The
+	// judge's own history shows such inputs are accepted as TL hacks.
+	Fallback bool   `json:"fallback,omitempty"`
+	Reject   string `json:"reject,omitempty"`
+	Notes    string `json:"notes,omitempty"`
 	// BugClass and Hypothesis come from the triage step and explain why this
 	// strategy was chosen for this solution.
 	BugClass   string `json:"bug_class,omitempty"`

@@ -126,6 +126,31 @@ func (s *Store) loadAllLocked(taskID int) ([]model.Candidate, error) {
 
 // Accepted returns every accepted candidate across all tasks.
 func (s *Store) Accepted() ([]model.Candidate, error) {
+	return s.collect(func(c model.Candidate) bool { return c.Accepted })
+}
+
+// Fallbacks returns every near-miss candidate across all tasks: valid inputs
+// that are not proofs but are worth submitting when the pair has nothing else.
+func (s *Store) Fallbacks() ([]model.Candidate, error) {
+	return s.collect(func(c model.Candidate) bool { return !c.Accepted && c.Fallback })
+}
+
+// Finished reports whether the pair's model attack ended without a proof: the
+// pipeline writes one Strategy "none" record when it gives up.
+func (s *Store) Finished(taskID int, target string) bool {
+	cs, err := s.LoadAll(taskID)
+	if err != nil {
+		return false
+	}
+	for _, c := range cs {
+		if c.Target == target && c.Strategy == "none" && !c.Accepted {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) collect(keep func(model.Candidate) bool) ([]model.Candidate, error) {
 	entries, err := os.ReadDir(s.Dir)
 	if err != nil {
 		return nil, err
@@ -144,7 +169,7 @@ func (s *Store) Accepted() ([]model.Candidate, error) {
 			return nil, err
 		}
 		for _, c := range cs {
-			if c.Accepted {
+			if keep(c) {
 				out = append(out, c)
 			}
 		}
@@ -204,6 +229,19 @@ func (s *Store) Export(dir string) ([]string, error) {
 		if cur, ok := best[k]; !ok || c.Score > cur.Score {
 			best[k] = c
 		}
+	}
+	// A pair with no proof still gets its best near miss: on the final one
+	// file per pair is submitted and a near miss beats an empty slot.
+	fallbacks, err := s.Fallbacks()
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range fallbacks {
+		k := model.SubmissionPair(c.TaskID, c.Target)
+		if cur, ok := best[k]; ok && (cur.Accepted || cur.Score >= c.Score) {
+			continue
+		}
+		best[k] = c
 	}
 	var written []string
 	for name, c := range best {
@@ -282,4 +320,33 @@ func (s *Store) Rewrite(taskID int, fn func(c model.Candidate) (model.Candidate,
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// BestFallback returns the highest scoring near-miss for one pair.
+func (s *Store) BestFallback(taskID int, target string) (model.Candidate, bool) {
+	cs, err := s.LoadAll(taskID)
+	if err != nil {
+		return model.Candidate{}, false
+	}
+	var best model.Candidate
+	found := false
+	for _, c := range cs {
+		if c.Accepted || !c.Fallback || c.Target != target {
+			continue
+		}
+		if !found || c.Score > best.Score {
+			best, found = c, true
+		}
+	}
+	return best, found
+}
+
+// KeepFallback appends a near-miss only when it beats the pair's best one so
+// far; a fuzzer that lands near the threshold on every seed would otherwise
+// write hundreds of records that all lose to the first good one.
+func (s *Store) KeepFallback(c model.Candidate) (bool, error) {
+	if cur, ok := s.BestFallback(c.TaskID, c.Target); ok && cur.Score >= c.Score {
+		return false, nil
+	}
+	return true, s.Append(c)
 }

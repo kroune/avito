@@ -151,3 +151,41 @@ func TestConcurrentAppendAndBest(t *testing.T) {
 		t.Fatalf("records %d, want 400 (torn or lost appends)", len(all))
 	}
 }
+
+func TestFallbackExportOnlyWithoutProof(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := filepath.Join(dir, "x.in")
+	if err := os.WriteFile(in, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 1-1 has a proof and a fallback; 1-2 only a fallback; 1-3 a miss only.
+	for _, c := range []model.Candidate{
+		{TaskID: 1, Target: "1-1", Strategy: "fuzz:random", InputPath: in, InputSHA: "a", Accepted: true, Score: 80},
+		{TaskID: 1, Target: "1-1", Strategy: "gen_tl_worstcase", InputPath: in, InputSHA: "b", Fallback: true, Score: 9},
+		{TaskID: 1, Target: "1-2", Strategy: "gen_tl_worstcase", InputPath: in, InputSHA: "c", Fallback: true, Score: 9.5},
+		{TaskID: 1, Target: "1-2", Strategy: "none", Reject: "no strategy produced a proven countertest"},
+		{TaskID: 1, Target: "1-3", Strategy: "none", Reject: "no strategy produced a proven countertest"},
+	} {
+		if err := st.Append(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fb, err := st.Fallbacks()
+	if err != nil || len(fb) != 2 {
+		t.Fatalf("fallbacks %d %v", len(fb), err)
+	}
+	if !st.Finished(1, "1-2") || st.Finished(1, "1-1") {
+		t.Fatal("Finished must follow the none record")
+	}
+	files, err := st.Export(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 || filepath.Base(files[0]) != "1-1.in" || filepath.Base(files[1]) != "1-2.in" {
+		t.Fatalf("export %v", files)
+	}
+}

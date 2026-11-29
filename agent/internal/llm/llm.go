@@ -39,9 +39,15 @@ type Usage struct {
 // Response is a parsed completion.
 type Response struct {
 	Content string
-	Usage   Usage
-	Model   string
-	Raw     string
+	// Reasoning carries the provider's reasoning_content when present. It is
+	// recorded for post-run analysis and never fed back into the conversation.
+	Reasoning string
+	// FinishReason is the provider's stop reason: "stop", "length" when the
+	// reply hit max_tokens, or whatever else the server says.
+	FinishReason string
+	Usage        Usage
+	Model        string
+	Raw          string
 }
 
 // Config describes one endpoint profile.
@@ -68,7 +74,12 @@ func FromEnv() Config {
 			Model:      envOr("HACK_LLM_MODEL", "tgpt/deepseek-v4-flash-0731"),
 			HeaderName: "Nestor-Token",
 			Timeout:    300 * time.Second,
-			MaxTokens:  4096,
+			// This endpoint exposes no reasoning channel, so the model reasons
+			// in the visible content. Raising the cap to 12k did not help: the
+			// analyses grew to 40k characters and were still cut before the
+			// tool block. The cap stays moderate and the loop compresses a
+			// cut-off reply so the waste is one turn, not the whole session.
+			MaxTokens: envInt("HACK_LLM_MAX_TOKENS", 6144),
 		}
 		c.APIKey = os.Getenv("NESTOR_TOKEN")
 		if c.APIKey == "" {
@@ -91,7 +102,7 @@ func FromEnv() Config {
 			Model:     envOr("HACK_LLM_MODEL", "Qwen/Qwen3-Coder-Next"),
 			APIKey:    envOr("HACK_TEAM_KEY", ""),
 			Timeout:   300 * time.Second,
-			MaxTokens: 4096,
+			MaxTokens: envInt("HACK_LLM_MAX_TOKENS", 8192),
 		}
 	}
 }
@@ -282,10 +293,12 @@ func (c *Client) post(ctx context.Context, payload []byte) (Response, error) {
 		content += "\n```tool\n{\"tool\":" + strconv.Quote(tc.Function.Name) + ",\"args\":" + args + "}\n```\n"
 	}
 	return Response{
-		Content: content,
-		Usage:   parsed.Usage,
-		Model:   parsed.Model,
-		Raw:     string(raw),
+		Content:      content,
+		Reasoning:    parsed.Choices[0].Message.ReasoningContent,
+		FinishReason: parsed.Choices[0].FinishReason,
+		Usage:        parsed.Usage,
+		Model:        parsed.Model,
+		Raw:          string(raw),
 	}, nil
 }
 

@@ -18,6 +18,13 @@ func Attack(t model.Task, target model.Solution, s Strategy) string {
 // fuzzer ran: the model is told what was already tried so it spends its turns
 // on the attacks a fuzzer cannot make.
 func AttackWith(t model.Task, target model.Solution, s Strategy, fz *FuzzStatus) string {
+	return AttackFull(t, target, s, fz, nil)
+}
+
+// AttackFull is AttackWith plus the triage diagnosis, when one exists: the
+// attack session starts from the named hypothesis instead of re-deriving it,
+// which is where the long untested analyses began.
+func AttackFull(t model.Task, target model.Solution, s Strategy, fz *FuzzStatus, tr *Triage) string {
 	timeMS, tlMS, memMB, maxIn := limitsOr(t.Limits)
 
 	var b strings.Builder
@@ -73,6 +80,7 @@ func AttackWith(t model.Task, target model.Solution, s Strategy, fz *FuzzStatus)
 	b.WriteString("\n\n")
 	b.WriteString(diagnosticsSection(target))
 	b.WriteString(fuzzSection(fz))
+	b.WriteString(triageSection(tr))
 
 	b.WriteString("## Strategy\n\n")
 	fmt.Fprintf(&b, "Name: %s\n", s.Name)
@@ -89,6 +97,19 @@ func AttackWith(t model.Task, target model.Solution, s Strategy, fz *FuzzStatus)
 	b.WriteString("- The reference solution must stay inside the limits too. A case the correct solution cannot survive is worthless.\n\n")
 	b.WriteString("Reply with one tool block. Call finish with the artifact name once the file is in place.\n")
 
+	return b.String()
+}
+
+// triageSection quotes the diagnosis made before the attack. It is a starting
+// hypothesis to test first, not a fact; the model is told both.
+func triageSection(tr *Triage) string {
+	if tr == nil || strings.TrimSpace(tr.Hypothesis) == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Diagnosis from the triage step\n\n")
+	fmt.Fprintf(&b, "Bug class: %s (confidence %s). Hypothesis: %s\n\n", orDash(tr.BugClass), orDash(tr.Confidence), oneLine(tr.Hypothesis, 600))
+	b.WriteString("Start from this hypothesis: build the smallest input that exercises it and run both solutions. If the run contradicts it, say so in one line and move to the next hypothesis; do not re-derive the diagnosis in prose.\n\n")
 	return b.String()
 }
 

@@ -92,6 +92,26 @@ type Result struct {
 	Accepted  bool
 	Reason    string
 	Kind      RejectionKind
+	// Fallback is set on a rejected result whose input is valid and whose
+	// predicted judge time reaches FallbackFraction of the kill threshold.
+	// The candidate carries a low score and is only submitted when the pair
+	// has nothing proven.
+	Fallback bool
+}
+
+// FallbackFraction is how close to the kill threshold a predicted judge time
+// must be for a non-proof to be kept as a last-resort submission.
+const FallbackFraction = 0.9
+
+// RequiredMargin is the fraction of the kill threshold a target must burn in
+// local CPU before the gate believes a timeout: the per-language calibration
+// raised to MinMargin when that is higher.
+func (g *Gate) RequiredMargin(lang string) float64 {
+	margin := MarginFor(lang)
+	if g.MinMargin > margin {
+		margin = g.MinMargin
+	}
+	return margin
 }
 
 // Check validates one input file against one target solution.
@@ -222,13 +242,11 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 	case model.VerdictTL:
 		// The required margin is calibrated per language against the judge's
 		// own verdict history (see speed.go); MinMargin only raises it.
-		margin := MarginFor(target.Lang)
-		if g.MinMargin > margin {
-			margin = g.MinMargin
-		}
+		margin := g.RequiredMargin(target.Lang)
 		if res.Candidate.Evidence.Margin < margin {
 			res.Reason = fmt.Sprintf("timeout margin %.2f below the %.2f required for %s, predicted %d ms of the %d ms limit on the judge",
 				res.Candidate.Evidence.Margin, margin, target.Lang, PredictedJudgeMS(target.Lang, targetRes.CPUms), tlms)
+			g.markFallback(&res, target.Lang, targetRes.CPUms, tlms)
 			return res, nil
 		}
 		res.Accepted = true
@@ -249,6 +267,7 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		v, same := runner.Compare(ref.Stdout, targetRes.Stdout)
 		if v == model.VerdictOK && same {
 			res.Reason = "target produced the same answer as the reference"
+			g.markFallback(&res, target.Lang, targetRes.CPUms, tlms)
 			return res, nil
 		}
 		if g.isMultiAnswer(t) {
@@ -431,4 +450,22 @@ func shortTail(s string) string {
 		out = out[:300]
 	}
 	return " (" + out + ")"
+}
+
+// markFallback keeps a valid, surviving input as a last-resort submission when
+// the target's predicted judge time is within FallbackFraction of the kill
+// threshold. The score stays far below any proof so a fallback never outranks
+// one, and rises with the predicted time so the closest near miss is chosen.
+func (g *Gate) markFallback(res *Result, lang string, cpuMS int64, tlms int) {
+	if tlms <= 0 || cpuMS <= 0 {
+		return
+	}
+	pred := PredictedJudgeMS(lang, cpuMS)
+	if float64(pred) < FallbackFraction*float64(tlms) {
+		return
+	}
+	res.Fallback = true
+	res.Candidate.Fallback = true
+	res.Candidate.Score = 10 * float64(pred) / float64(tlms)
+	res.Candidate.Notes = fmt.Sprintf("near-miss timeout: %d ms locally predicts %d ms on the judge against a %d ms threshold; not a proof", cpuMS, pred, tlms)
 }

@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hackagent/internal/agent"
@@ -46,7 +47,21 @@ type Synth struct {
 	MaxTurns int           // default 10
 	Arbiter  synth.Arbiter // optional second opinion after the mechanical floor
 	// LastResult is the outcome of the most recent synthesis, for reports.
+	// It is shared, so concurrent Ensure callers must use Result instead.
 	LastResult synth.Result
+
+	resultMu sync.Mutex
+	results  sync.Map // task ID -> synth.Result of the latest synthesis
+}
+
+// Result returns the outcome of the latest synthesis of one task. It is safe
+// under concurrent Ensure calls for distinct tasks, unlike LastResult.
+func (s *Synth) Result(taskID int) (synth.Result, bool) {
+	v, ok := s.results.Load(taskID)
+	if !ok {
+		return synth.Result{}, false
+	}
+	return v.(synth.Result), true
 }
 
 const (
@@ -119,7 +134,10 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 
 	wsDir := filepath.Join(s.Dir, "work", strconv.Itoa(t.ID))
 	res, err := synth.Run(ctx, s.options(), t, s.Spec(), wsDir)
+	s.resultMu.Lock()
 	s.LastResult = res
+	s.resultMu.Unlock()
+	s.results.Store(t.ID, res)
 	if err != nil {
 		return "", err
 	}

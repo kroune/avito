@@ -40,6 +40,43 @@ Complete IO API (io.hpp is harness-owned):
 
 Only inside an exceptional if (io.is_gen()) constructive branch you may also use io.write_integer(value), io.write_token(ascii), and io.random(lo,hi). The validation side must still execute the ordinary IO calls for the same format. Prefer the ordinary bidirectional operations; is_gen is for constructions that random sampling cannot reasonably find, not a second generator architecture.
 
+## Recipes for promises that random draws rarely satisfy
+The pattern is always the same: the validation side reads with the ordinary calls, the generation side constructs and writes the same tokens, then both sides check the promise with ensure. write_integer puts a space before a value that is not first on its line; eoln ends the line in both modes.
+
+    // a permutation, or any array of distinct values
+    std::vector<long long> p;
+    if (io.is_gen()) {
+        for (int i = 1; i <= n; i++) p.push_back(i);
+        for (int i = n - 1; i > 0; i--) std::swap(p[i], p[io.random(0, i)]);
+        for (auto v : p) io.write_integer(v);
+    } else {
+        p = io.array(n, 1, n, "p");
+    }
+    io.ensure(std::set<long long>(p.begin(), p.end()).size() == p.size(), "p has distinct values");
+    io.eoln();
+
+    // m distinct undirected edges, no self-loops, connected: a spanning tree plus extra edges
+    std::vector<std::pair<int,int>> e;
+    if (io.is_gen()) {
+        std::set<std::pair<int,int>> used;
+        for (int v = 2; v <= n; v++) { int u = io.random(1, v - 1); used.insert({u, v}); }
+        while ((int)used.size() < m) {
+            int u = io.random(1, n), v = io.random(1, n);
+            if (u != v) used.insert({std::min(u, v), std::max(u, v)});
+        }
+        e.assign(used.begin(), used.end());
+        for (int i = (int)e.size() - 1; i > 0; i--) std::swap(e[i], e[io.random(0, i)]);
+        for (auto [u, v] : e) { io.write_integer(u); io.write_integer(v); io.eoln(); }
+    } else {
+        for (int i = 0; i < m; i++) { int u = io.integer(1, n, "u"), v = io.integer(1, n, "v"); io.eoln(); e.push_back({u, v}); }
+    }
+    // both modes: ensure no self-loop, no duplicate (normalised pair in a set), connectivity with a DSU over e
+
+    // a sorted array: draw, sort, write; validation reads and checks the order
+    // k distinct indices out of n, or a subset: sample, sort, write; validation reads and checks strict increase
+
+m must be at most the number of distinct pairs and at least n-1 when connectivity is promised; derive m's bounds from n before drawing it. Everything you may call is listed above: do not read io.hpp, main.cpp, validator.cpp, generator.cpp or vendor/, they only cost turns.
+
 ## Constraints and promises
 Check everything the statement says: line layout, token counts, every numeric range and implicit index bound, string length/alphabet, distinctness, sortedness, connectivity and every cross-field promise. Resolve dynamic bounds from values already returned. Use ensure for every promise in both modes. Validation failures exit 1. Generation ensure failures trigger deterministic rejection sampling with fresh jngen draws, capped at 64 attempts; an impossible constraint exits 2 rather than looping. Testlib parsing and harness byte checks reject BOM, NUL, non-ASCII, lone CR, blank content lines, wrong-line tokens and extra content. Integer reads reject numeric plus signs; token() may declare '+' as an ordinary string. CRLF, multiple blanks, leading zeros and a missing final newline are accepted.
 
