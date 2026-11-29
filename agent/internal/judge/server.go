@@ -48,6 +48,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /submissions/{id}", s.get)
 	mux.HandleFunc("POST /api/v1/submissions", s.apiSubmit)
 	mux.HandleFunc("GET /api/v1/submissions/{id}", s.apiGet)
+	mux.HandleFunc("GET /api/v1/progress", s.apiProgress)
 	return mux
 }
 
@@ -155,6 +156,41 @@ func (s *Server) apiReply(w http.ResponseWriter, id string, sub *apiSubmission) 
 	json.NewEncoder(w).Encode(map[string]any{
 		"submission_id": id, "state": "DONE", "poll_after_ms": 0, "results": results,
 	})
+}
+
+// apiProgress is the team-wide view: every pair's verdict history across all
+// submissions, HACKED pairs collapsed to the single string the real service
+// uses, plus the ids still running.
+func (s *Server) apiProgress(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	results := map[string]any{}
+	pending := []string{}
+	for id, sub := range s.api {
+		if !sub.done {
+			pending = append(pending, id)
+			continue
+		}
+		for pair, statuses := range sub.results {
+			if cur, ok := results[pair].(string); ok && cur == apiHacked {
+				continue
+			}
+			hacked := false
+			for _, st := range statuses {
+				if st == apiHacked {
+					hacked = true
+				}
+			}
+			if hacked {
+				results[pair] = apiHacked
+				continue
+			}
+			prev, _ := results[pair].([]string)
+			results[pair] = append(prev, statuses...)
+		}
+	}
+	s.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"pending_submissions": pending, "results": results})
 }
 
 // apiStatus maps a cabinet verdict onto the API's three statuses.

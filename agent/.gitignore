@@ -7,3 +7,5 @@ data-smoke/
 /submit/
 # build
 /hackagent
+.env.final
+data-final/

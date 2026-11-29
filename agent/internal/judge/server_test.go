@@ -3,6 +3,7 @@ package judge
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"hackagent/internal/submit"
 )
 
 // postAPI uploads one payload the way internal/submit does: raw body,
@@ -106,9 +109,43 @@ func TestAPISubmissionProtocol(t *testing.T) {
 		t.Fatalf("malformed input = %q, want INVALID_TEST", got)
 	}
 
+	// Progress collapses the pair's history to HACKED, and a fresh submit
+	// service learns it as an external proof.
+	resp, err := http.Get(ts.URL + "/api/v1/progress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var progress struct {
+		Results map[string]any `json:"results"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&progress); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if progress.Results["1-1"] != "HACKED" {
+		t.Fatalf("progress 1-1 = %v, want HACKED", progress.Results["1-1"])
+	}
+	dir := t.TempDir()
+	service, err := submit.New(submit.Config{Server: ts.URL, Token: "t", AllowHTTP: true,
+		InputDir: filepath.Join(dir, "in"), StateDir: filepath.Join(dir, "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	learned, err := service.SyncProgress(context.Background())
+	if err != nil || len(learned) != 1 || learned[0] != "1-1" {
+		t.Fatalf("SyncProgress = %v, %v", learned, err)
+	}
+	view, err := submit.NewTracker(filepath.Join(dir, "state")).View()
+	if err != nil || !view.Hacked("1-1") {
+		t.Fatalf("external hack not visible: %v %v", view.Hacked("1-1"), err)
+	}
+	if learned, _ := service.SyncProgress(context.Background()); len(learned) != 0 {
+		t.Fatalf("second sync learned %v again", learned)
+	}
+
 	// Without a bearer token the API refuses.
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/submissions", bytes.NewReader([]byte("7 2\n")))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -55,7 +55,9 @@ import (
 
 func main() {
 	log.SetFlags(log.Ltime)
-	loadEnv(".env.local")
+	// HACK_ENV selects the env file (default .env.local), so a final-stage
+	// profile can live next to the development one without editing either.
+	loadEnv(envOr("HACK_ENV", ".env.local"))
 	if c := readFile(".hack_cookie"); c != "" {
 		os.Setenv("HACK_COOKIE", c)
 	}
@@ -287,6 +289,14 @@ func cmdRun(ctx context.Context, args []string) error {
 		})
 		if err != nil {
 			return err
+		}
+		// Pairs the team hacked by hand or from another machine are not in
+		// this run's state; the cabinet knows them, and spending a pair's
+		// budget or a submission on them would be waste.
+		if learned, err := service.SyncProgress(ctx); err != nil {
+			log.Printf("server progress: %v", err)
+		} else if len(learned) > 0 {
+			log.Printf("server progress: already hacked %s", strings.Join(learned, ", "))
 		}
 		submitCtx, stopSubmit := context.WithCancel(ctx)
 		defer stopSubmit()
@@ -1131,6 +1141,13 @@ func parseIntSet(s string) map[int]bool {
 		}
 	}
 	return out
+}
+
+func envOr(k, def string) string {
+	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		return v
+	}
+	return def
 }
 
 func loadEnv(path string) {

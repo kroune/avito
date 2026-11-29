@@ -353,7 +353,10 @@ func BudgetFromEnv() *Budget {
 	// The published caps only bind the contest endpoint. Development endpoints
 	// are still metered, so the same numbers can be compared, but they never
 	// block.
-	inHour, outHour, inTotal, outTotal := 250_000, 500_000, 1_900_000, 1_360_000
+	// Final-stage numbers from the team cabinet on 2026-11-29 (the online
+	// stage had 250k/500k per hour and 1.9M/1.36M per stage). Override with
+	// HACK_BUDGET_* when the cabinet shows something else.
+	inHour, outHour, inTotal, outTotal := 7_000_000, 7_000_000, 9_500_000, 4_800_000
 	if p := os.Getenv("HACK_LLM_PROFILE"); p != "" && p != "contest" {
 		inHour, outHour, inTotal, outTotal = 1<<40, 1<<40, 1<<40, 1<<40
 	}
