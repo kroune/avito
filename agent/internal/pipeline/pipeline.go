@@ -814,10 +814,10 @@ func (o *Options) generatorSampler(ctx context.Context, t model.Task, ws *agent.
 			return "", err.Error(), false
 		}
 		cctx, cancel := context.WithTimeout(ctx, o.GenTimeout)
-		cmd := exec.CommandContext(cctx, runner.PythonPath(), genPath, fmt.Sprintf("%d", seed))
+		cmd := exec.CommandContext(cctx, runner.PythonPath(), runner.PythonArgs(genPath, fmt.Sprintf("%d", seed))...)
 		agent.IsolateProcess(cmd)
 		cmd.Dir = ws.Root
-		cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
+		cmd.Env = append(os.Environ(), runner.PythonEnv()...)
 		var stderr bytes.Buffer
 		cmd.Stdout = f
 		cmd.Stderr = &stderr

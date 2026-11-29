@@ -327,11 +327,11 @@ func (a *LLM) confirm(ctx context.Context, t model.Task, spec synth.Spec, ws *ag
 	if spec.Kind == "spec" {
 		cmd = exec.CommandContext(cctx, binary, "validate", inPath)
 	} else {
-		cmd = exec.CommandContext(cctx, runner.PythonPath(), args...)
+		cmd = exec.CommandContext(cctx, runner.PythonPath(), runner.PythonArgs(args[0], args[1:]...)...)
 	}
 	agent.IsolateProcess(cmd)
 	cmd.Dir = ws.Root
-	cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
+	cmd.Env = append(os.Environ(), runner.PythonEnv()...)
 	var out limited
 	out.limit = 16 << 10
 	cmd.Stdout, cmd.Stderr = &out, &out

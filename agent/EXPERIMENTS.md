@@ -40,6 +40,7 @@ TL 2 s, task 3 0.5 s, others 4 s).
 | `HACK_MIN_MARGIN` (default 0) | extra TL margin on top of the per-language calibration (`internal/verify/speed.go`, C++ 2.30×, Python 0.71×, safety 1.5). The old fixed 1.4 floor rejected 3-2's judge-confirmed TL (margin 1.26). |
 | `HACK_SUBMIT_ALLOW_HTTP=1` | lets `-submit` talk to a plain-HTTP judge, used only for the local mock (`hackagent judge -serve`). Production stays HTTPS-only. |
 | `HACK_PYTHON` (stock CPython 3.12 via uv) | Apple's 3.9 has no int/str digit limit; with stock CPython 9-3 is an RE on any 4301+-digit number (the author's own solution raises the limit). `recheck` kept 46/46 proofs under the switch. |
+| judge run parameters (published 29.11) | `g++ -std=c++17 -O2 -pipe -fmax-errors=3`; `/usr/bin/python3 -B` (3.12.3) with `PYTHONINTMAXSTRDIGITS=0` and `LANG=C.UTF-8`. The digit limit is therefore off on the judge: the 9-3 RE above does not reproduce there, and every cached Python verdict was invalidated by adding the env to the run-cache key. |
 | g++ `-Wno-narrowing -Wno-c++11-narrowing` | clang errors where GNU g++ warns; 10-1 was a CE here and "unprovable" for 25 attempts until fixed. |
 | memory verdict from peak RSS | 8-2 re-proved as ML (16.9 GB peak vs 256 MiB). |
 | TL margin 1.4× | Judge calibration from the site: the 2-5 loop takes 0.65 s here and TLs on the judge at 1.5 s but not at 4 s, so the judge is 2.3×–6× slower than this laptop on a tight integer-division loop. A `judge slowdown` multiplier in the gate is the knob that is still missing. |

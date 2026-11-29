@@ -78,7 +78,20 @@ public:
         }
     }
 
+    // Range trace: one line per ranged call, "<name> <lo> <hi>", so the
+    // harness can compare what the generation branch and the validation
+    // branch of a spec declare for the same input. Enabled by the harness,
+    // never by a spec.
+    void trace_to(std::string* sink) { trace_ = sink; }
+
 protected:
+    void trace(const std::string& name, long long lo, long long hi) const {
+        if (trace_ != nullptr) {
+            trace_->append(name).append(" ").append(std::to_string(lo)).append(" ")
+                .append(std::to_string(hi)).append("\n");
+        }
+    }
+
     void mark_eof() {
         if (eof_called_) {
             throw SpecError("io.eof() called more than once");
@@ -91,6 +104,7 @@ private:
     Seed seed_;
     std::string profile_;
     bool eof_called_ = false;
+    std::string* trace_ = nullptr;
 };
 
 using SpecFunction = void (*)(IO&);

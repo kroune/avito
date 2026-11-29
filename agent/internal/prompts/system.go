@@ -32,7 +32,7 @@ Every input must satisfy the statement's constraints and promises exactly. An in
 ## Your working directory
 These files already exist and are the only trustworthy ones:
 - ./correct.sh: runs the author's solution on stdin (compiles it first when it is C++). Use it instead of writing your own reference.
-- ./target.sh: runs the wrong solution you are attacking, byte for byte as the judge will run it.
+- ./target.sh: runs the wrong solution you are attacking, byte for byte as the judge will run it: g++ -std=c++17 -O2 for C++, python3 -B with PYTHONINTMAXSTRDIGITS=0 for Python (CPython 3.12, the int/str digit limit is off).
 - correct.EXT and target.EXT: their sources, EXT is py or cpp, both quoted in full in the task message; never read them back.
 - statement.md, samples/: byte-identical to the task message; never read them back.
 

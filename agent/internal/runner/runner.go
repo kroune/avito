@@ -82,14 +82,30 @@ func (l *Local) python() string {
 }
 
 // PythonPath picks the interpreter for Python solutions: $HACK_PYTHON when
-// set, else "python3" from PATH. The judge runs a stock CPython; Apple's 3.9
-// differs in ways that hide real crashes (it has no int/str digit limit, for
-// one), so a run that matters should point this at a stock 3.11+ build.
+// set, else "python3" from PATH. The judge runs a stock CPython 3.12.3 as
+// /usr/bin/python3; Apple's 3.9 differs in ways that hide real crashes, so a
+// run that matters should point this at a stock 3.12 build.
 func PythonPath() string {
 	if p := os.Getenv("HACK_PYTHON"); p != "" {
 		return p
 	}
 	return "python3"
+}
+
+// PythonEnv is the environment the judge adds for a Python solution, plus a
+// fixed hash seed for local reproducibility. PYTHONINTMAXSTRDIGITS=0 lifts
+// CPython's 4300-digit int/str conversion limit, so a long number is never a
+// crash on the judge and a hack built on that limit does not reproduce there.
+// PYTHONDONTWRITEBYTECODE mirrors the judge's -B for scripts the solution
+// may import. Every place that runs Python on behalf of the judge, including
+// the model's shell, must use the same list or verdicts will disagree.
+func PythonEnv() []string {
+	return []string{"PYTHONINTMAXSTRDIGITS=0", "LANG=C.UTF-8", "PYTHONDONTWRITEBYTECODE=1", "PYTHONHASHSEED=0"}
+}
+
+// PythonArgs is the judge's argument list for one script: python3 -B script.
+func PythonArgs(script string, extra ...string) []string {
+	return append([]string{"-B", script}, extra...)
 }
 
 func (l *Local) Name() string { return "local" }
@@ -309,18 +325,22 @@ func (l *Local) binary(ctx context.Context, sol model.Solution) (string, error) 
 }
 
 // CompileFlags is the g++ command line used for every C++ solution. The judge
-// runs GNU g++ on Linux, where a narrowing conversion of a non-constant inside
-// braces is only a warning; Apple's clang masquerading as g++ makes it an
-// error, so the warning is disabled explicitly or a solution that compiles on
-// the judge would be a CE here.
+// runs "g++ -std=c++17 -O2 -pipe -fmax-errors=3 solution.cpp -o program" with
+// GNU g++ on Linux. -fmax-errors is omitted: it only caps how many errors are
+// printed, and Apple's clang masquerading as g++ warns about it on every
+// build, which would pollute the diagnostics shown to the model. On GNU g++ a
+// narrowing conversion of a non-constant inside braces is only a warning;
+// clang makes it an error, so the warning is disabled explicitly or a
+// solution that compiles on the judge would be a CE here.
 func CompileFlags(out, src string) []string {
-	return []string{"-O2", "-std=c++17", "-Wno-narrowing", "-Wno-c++11-narrowing", "-o", out, src}
+	return []string{"-std=c++17", "-O2", "-pipe", "-Wno-narrowing", "-Wno-c++11-narrowing", src, "-o", out}
 }
 
 // Launcher returns a shell script that runs one seeded solution file
 // (<base>.py or <base>.cpp next to the script) on stdin, compiling C++ once
-// with the same flags the gate uses. Model workspaces get one per solution so
-// the model never guesses how a file is built or which interpreter runs it.
+// with the same flags the gate uses and running Python with the judge's
+// arguments and environment. Model workspaces get one per solution so the
+// model never guesses how a file is built or which interpreter runs it.
 func Launcher(base, lang string) string {
 	if lang == "cpp" {
 		return "#!/bin/sh\n" +
@@ -332,7 +352,7 @@ func Launcher(base, lang string) string {
 	}
 	return "#!/bin/sh\n" +
 		"d=$(cd \"$(dirname \"$0\")\" && pwd)\n" +
-		"exec " + PythonPath() + " \"$d/" + base + ".py\" \"$@\"\n"
+		"exec env " + strings.Join(PythonEnv(), " ") + " " + PythonPath() + " " + strings.Join(PythonArgs("\"$d/"+base+".py\""), " ") + " \"$@\"\n"
 }
 
 // Run executes the solution once. Conclusive results are served from CacheDir
@@ -376,7 +396,7 @@ func (l *Local) cacheKey(spec Spec) string {
 	fmt.Fprintf(h, "lang=%s\n", spec.Sol.Lang)
 	switch spec.Sol.Lang {
 	case "py":
-		fmt.Fprintf(h, "python=%s\n", l.python())
+		fmt.Fprintf(h, "python=%s args=-B env=%s\n", l.python(), strings.Join(PythonEnv(), " "))
 	case "cpp":
 		fmt.Fprintf(h, "g++=%s\n", strings.Join(CompileFlags("out", "src"), " "))
 	}
@@ -457,7 +477,7 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 	var args []string
 	switch spec.Sol.Lang {
 	case "py":
-		name, args = l.python(), []string{spec.Sol.Path}
+		name, args = l.python(), PythonArgs(spec.Sol.Path)
 	case "cpp":
 		bin, err := l.binary(ctx, spec.Sol)
 		if err != nil {
@@ -487,7 +507,7 @@ func (l *Local) runOnce(ctx context.Context, spec Spec) (model.RunResult, error)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cmd.Dir = l.WorkDir
-	cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
+	cmd.Env = append(os.Environ(), PythonEnv()...)
 
 	start := time.Now()
 	runErr := cmd.Run()

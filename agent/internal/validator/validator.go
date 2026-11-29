@@ -231,9 +231,9 @@ func execute(ctx context.Context, validatorPath, inputPath string) (outcome, err
 
 	cctx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, runner.PythonPath(), absValidator, absIn)
+	cmd := exec.CommandContext(cctx, runner.PythonPath(), runner.PythonArgs(absValidator, absIn)...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
+	cmd.Env = append(os.Environ(), runner.PythonEnv()...)
 	var stdout, stderr limited
 	stdout.limit, stderr.limit = 16<<10, 16<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

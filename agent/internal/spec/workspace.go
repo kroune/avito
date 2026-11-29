@@ -88,6 +88,7 @@ import hashlib
 import os
 import re
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -204,6 +205,35 @@ def main():
         if c is not None:
             expect("sample %s / lone-cr" % n, c.encode(), False, "a lone CR must be rejected")
 
+    def ranges(args, data=None):
+        p = subprocess.run([os.path.abspath(BINARY)] + args, input=data, capture_output=True, timeout=GEN_TIMEOUT * 5)
+        _, _, body = p.stderr.decode(errors="replace").partition("--trace--\n")
+        out = []
+        for ln in body.splitlines():
+            f = ln.split()
+            if len(f) >= 3:
+                out.append((" ".join(f[:-2]), f[-2], f[-1]))
+        return out
+
+    def range_mismatch(data, profile):
+        # Both branches must declare the same bounds for the same call. A
+        # bound applied only under is_gen (a sum budget, a dynamic limit)
+        # keeps the generator below what the validator accepts.
+        path = os.path.join(tempfile.gettempdir(), "harness-trace-%d.in" % os.getpid())
+        with open(path, "wb") as fh:
+            fh.write(data)
+        try:
+            gen = ranges(["trace-gen", "0", profile])
+            val = ranges(["trace-validate", path])
+        finally:
+            os.unlink(path)
+        for i, (g, v) in enumerate(zip(gen, val)):
+            if g[0] != v[0]:
+                return "call %d is %s when generating but %s when validating; both modes must make the same IO calls in the same order" % (i + 1, g[0], v[0])
+            if g[1:] != v[1:]:
+                return "%s is drawn from [%s, %s] when generating but accepted from [%s, %s] when validating; compute the bound once before the call, from values already read, and use it in both modes" % (g[0], g[1], g[2], v[1], v[2])
+        return ""
+
     for profile in profiles:
         seen = set()
         for seed in range(SEEDS):
@@ -235,6 +265,11 @@ def main():
             if code != 0:
                 report(False, name + " / validate", "the spec rejects its own output: %s" % reason)
                 break
+            if seed == 0:
+                msg = range_mismatch(data, profile)
+                if msg:
+                    report(False, name + " / same bounds in both modes", msg)
+                    break
             try:
                 t0 = time.time()
                 r = subprocess.run(["./correct.sh"], input=data, capture_output=True,

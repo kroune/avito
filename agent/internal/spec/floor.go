@@ -104,6 +104,22 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 			if err := expectVerdict(ctx, specPath, inPath, name+" / validate", "every generated input passes the spec's own validate", true, string(raw)); err != nil {
 				return err
 			}
+			// Both branches must declare the same bounds for the same call.
+			// A generation branch with its own, smaller limits (task 5: the
+			// sum budget applied only under is_gen) keeps the fuzzer from
+			// ever reaching the statement's real maximum.
+			if seed == 0 {
+				_, genRanges, gerr := TraceGenerate(ctx, specPath, seed, profile)
+				_, valRanges, verr := TraceValidate(ctx, specPath, inPath)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if gerr == nil && verr == nil {
+					if msg := RangeMismatch(genRanges, valRanges); msg != "" {
+						return &CaseError{Case: name + " / same bounds in both modes", Want: "every io.size/io.integer/io.array/io.token call declares the same range whether generating or validating", Got: msg, Target: clipInput(raw)}
+					}
+				}
+			}
 			res, err := s.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: inPath, Limits: t.Limits})
 			if ctx.Err() != nil {
 				return ctx.Err()

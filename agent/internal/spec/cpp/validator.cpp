@@ -33,6 +33,11 @@ public:
     explicit ValidatorIO(InStream& input) : IO(false, 0, ""), input_(input) {}
 
     long long integer(long long lo, long long hi, const std::string& name) override {
+        trace(name, lo, hi);
+        return readInteger(lo, hi, name);
+    }
+
+    long long readInteger(long long lo, long long hi, const std::string& name) {
         if (lo > hi) {
             throw SpecError(name + ": empty integer range");
         }
@@ -86,8 +91,9 @@ public:
         }
         std::vector<long long> values;
         values.reserve(static_cast<std::size_t>(n));
+        trace(name + "[]", lo, hi);
         for (int i = 0; i < n; ++i) {
-            values.push_back(integer(lo, hi, name + "[" + std::to_string(i + 1) + "]"));
+            values.push_back(readInteger(lo, hi, name + "[" + std::to_string(i + 1) + "]"));
         }
         return values;
     }
@@ -95,6 +101,7 @@ public:
     std::string token(int minLength, int maxLength, const std::string& alphabet,
                       const std::string& name) override {
         checkTokenArguments(minLength, maxLength, alphabet);
+        trace(name, minLength, maxLength);
         skipHorizontalBlanks();
         std::string value = input_.readToken();
         ensure(static_cast<int>(value.size()) >= minLength &&
@@ -281,7 +288,7 @@ std::string normalizedInput(const std::string& path) {
 
 } // namespace
 
-int runValidator(SpecFunction function, const std::string& path) {
+int runValidator(SpecFunction function, const std::string& path, std::string* trace) {
     try {
         std::string bytes = normalizedInput(path);
         std::FILE* file = std::tmpfile();
@@ -297,6 +304,7 @@ int runValidator(SpecFunction function, const std::string& path) {
         input.init(file, _input);
         input.strict = true;
         ValidatorIO io(input);
+        io.trace_to(trace);
         function(io);
         io.finish();
         // InStream owns and closes the FILE* passed to init().

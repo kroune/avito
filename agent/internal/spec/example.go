@@ -42,3 +42,9 @@ var recipesSpec string
 //
 //go:embed testdata/sumcases.cpp
 var sumCasesSpec string
+
+// badSumSpec applies the shared total only when generating: the shape the
+// floor's same-bounds check exists to reject.
+//
+//go:embed testdata/badsum.cpp
+var badSumSpec string

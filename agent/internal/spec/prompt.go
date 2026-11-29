@@ -38,7 +38,7 @@ Complete IO API (io.hpp is harness-owned):
     void io.eoln(); void io.eof();
     void io.ensure(condition, reason);
 
-Only inside an exceptional if (io.is_gen()) constructive branch you may also use io.write_integer(value), io.write_token(ascii), and io.random(lo,hi). The validation side must still execute the ordinary IO calls for the same format. Prefer the ordinary bidirectional operations; is_gen is for constructions that random sampling cannot reasonably find, not a second generator architecture.
+Only inside an exceptional if (io.is_gen()) constructive branch you may also use io.write_integer(value), io.write_token(ascii), and io.random(lo,hi). The validation side must still execute the ordinary IO calls for the same format. Prefer the ordinary bidirectional operations; is_gen is for constructions that random sampling cannot reasonably find, not a second generator architecture. Never put a bound in one branch only: the floor replays every generated input through validation and rejects the spec when a call declares a different range in the two modes (a sum budget applied only under is_gen is the classic case). Compute each bound once, before the call, from values already read, and use it in both modes.
 
 ## Recipes for promises that random draws rarely satisfy
 The pattern is always the same: the validation side reads with the ordinary calls, the generation side constructs and writes the same tokens, then both sides check the promise with ensure. write_integer puts a space before a value that is not first on its line; eoln ends the line in both modes.

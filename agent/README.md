@@ -218,9 +218,17 @@ the blank-run cap and the digit-length rule below.
 
 Configuration is read from the environment with `.env.local` as fallback:
 `HACK_LLM_PROFILE` (`contest` for the hosted Qwen, `nessy` for the local dev
-model), `HACK_TEAM_KEY`, `HACK_COOKIE`, `HACK_PYTHON` (a stock CPython 3.11+;
+model), `HACK_TEAM_KEY`, `HACK_COOKIE`, `HACK_PYTHON` (a stock CPython 3.12;
 Apple's 3.9 hides real crashes), `HACK_BUDGET_*` caps. `run` writes an
 `environment.json` manifest with Python, g++, OS/architecture and compile flags.
+
+Solutions run the way the judge runs them (`internal/runner`): C++ is built
+with `g++ -std=c++17 -O2 -pipe` (the judge adds `-fmax-errors=3`, which only
+caps the error listing; clang needs `-Wno-narrowing` on top to match GNU
+g++), Python runs as `python3 -B solution.py` under `PYTHONINTMAXSTRDIGITS=0`
+and `LANG=C.UTF-8`. The digit-limit variable means a number above 4300 digits
+is never a crash on the judge, so the prompts no longer treat a missing
+`sys.set_int_max_str_digits` call as a bug.
 
 `submit` uses `HACK_TOKEN` (or `HACK_TEAM_KEY`/`HACK_TOKEN_FILE`) and
 `HACK_SERVER`, sends new exported inputs through the real `/api/v1/submissions`

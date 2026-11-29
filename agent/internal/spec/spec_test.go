@@ -364,6 +364,10 @@ func TestWriterHarnessAgreesWithFloor(t *testing.T) {
 	if code == 0 || !strings.Contains(out, "FAIL profile tiny seed 0 / validate") {
 		t.Fatalf("harness must catch cross-mode drift:\n%s", out)
 	}
+	out, code = run(badSumSpec)
+	if code == 0 || !strings.Contains(out, "same bounds in both modes") || !strings.Contains(out, "n is drawn from") {
+		t.Fatalf("harness must catch a bound applied in one branch only:\n%s", out)
+	}
 }
 
 func TestRetryPolicyAndFailureHistory(t *testing.T) {
@@ -460,5 +464,41 @@ func TestStaleHarnessReinstallDoesNotDeadlock(t *testing.T) {
 		}
 	case <-time.After(2 * time.Minute):
 		t.Fatal("Ensure deadlocked on a stale spec")
+	}
+}
+
+// A spec whose generation branch applies a bound the validation branch does
+// not (the task-5 shape: the sum budget only under is_gen) must fail the
+// floor with the mismatch named, and the shared-total recipe must pass it.
+func TestFloorRejectsBranchSpecificBounds(t *testing.T) {
+	requireCXX(t)
+	ctx := context.Background()
+	binary := compileBody(t, badSumSpec)
+	dir := t.TempDir()
+	raw, genRanges, err := TraceGenerate(ctx, binary, 0, "max_size")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := filepath.Join(dir, "x.in")
+	_ = os.WriteFile(in, raw, 0o644)
+	ok, valRanges, err := TraceValidate(ctx, binary, in)
+	if err != nil || !ok {
+		t.Fatalf("validate: ok=%v err=%v", ok, err)
+	}
+	if msg := RangeMismatch(genRanges, valRanges); !strings.Contains(msg, "n is drawn from") {
+		t.Fatalf("mismatch not detected: %q (gen %d, val %d ranges)", msg, len(genRanges), len(valRanges))
+	}
+	good := compileBody(t, sumCasesSpec)
+	raw, genRanges, err = TraceGenerate(ctx, good, 0, "max_size")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(in, raw, 0o644)
+	_, valRanges, err = TraceValidate(ctx, good, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg := RangeMismatch(genRanges, valRanges); msg != "" {
+		t.Fatalf("recipe flagged: %s", msg)
 	}
 }

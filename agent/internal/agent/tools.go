@@ -108,7 +108,10 @@ func (w *Workspace) Tools() []Tool {
 				cmd := exec.CommandContext(cctx, "bash", "-lc", cmdStr)
 				IsolateProcess(cmd)
 				cmd.Dir = w.Root
-				cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONUNBUFFERED=1", "PYTHONDONTWRITEBYTECODE=1")
+				// The judge's Python environment, mirrored from runner.PythonEnv
+				// (this package cannot import runner), plus unbuffered output so a
+				// probe cut off by the wall clock still shows what it printed.
+				cmd.Env = append(os.Environ(), "PYTHONINTMAXSTRDIGITS=0", "LANG=C.UTF-8", "PYTHONDONTWRITEBYTECODE=1", "PYTHONHASHSEED=0", "PYTHONUNBUFFERED=1")
 				// The model types python3; make it the same interpreter the
 				// verifier uses, or what it observes in bash and what the gate
 				// measures would disagree.

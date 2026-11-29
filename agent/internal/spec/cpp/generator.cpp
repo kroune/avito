@@ -89,6 +89,7 @@ public:
     }
 
     long long integer(long long lo, long long hi, const std::string& name) override {
+        trace(name, lo, hi);
         long long value = pickInteger(lo, hi, name);
         if (value < lo || value > hi) {
             throw SpecError(name + ": generated integer escaped its range");
@@ -101,6 +102,7 @@ public:
         if (lo > hi) {
             throw SpecError(name + ": empty size range");
         }
+        trace(name, lo, hi);
         long long value = 0;
         if (profile() == "tiny") {
             value = boundedRandom(lo, cappedUpper(lo, hi, 3), name);
@@ -135,6 +137,9 @@ public:
         if (lo > hi) {
             throw SpecError(name + ": empty integer range");
         }
+        // ValidatorIO traces every element through integer(); one summary
+        // line keeps the generation trace comparable without n lines.
+        trace(name + "[]", lo, hi);
         std::vector<long long> values;
         values.reserve(static_cast<std::size_t>(n));
         if ((profile() == "degenerate" || profile() == "max_degenerate") && n > 0) {
@@ -164,6 +169,7 @@ public:
         if (minLength < 1 || minLength > maxLength || maxLength > 1000000 || alphabet.empty()) {
             throw SpecError(name + ": invalid token bounds or empty alphabet");
         }
+        trace(name, minLength, maxLength);
         for (unsigned char c : alphabet) {
             if (c <= 32 || c >= 127) {
                 throw SpecError(name + ": alphabet must contain visible ASCII bytes only");
@@ -351,7 +357,7 @@ bool knownProfile(const std::string& profile) {
 
 } // namespace
 
-int runGenerator(SpecFunction function, IO::Seed seed, const std::string& profile) {
+int runGenerator(SpecFunction function, IO::Seed seed, const std::string& profile, std::string* trace) {
     if (!knownProfile(profile)) {
         std::cerr << "unknown profile: " << profile << '\n';
         return 2;
@@ -361,6 +367,10 @@ int runGenerator(SpecFunction function, IO::Seed seed, const std::string& profil
         std::ostringstream output;
         IO::Seed attemptSeed = seed + static_cast<IO::Seed>(attempt) * 0x9e3779b97f4a7c15ULL;
         GeneratorIO io(output, attemptSeed, profile);
+        if (trace != nullptr) {
+            trace->clear();
+        }
+        io.trace_to(trace);
         try {
             function(io);
             io.finish();
