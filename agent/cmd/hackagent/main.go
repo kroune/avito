@@ -215,7 +215,8 @@ func cmdRun(ctx context.Context, args []string) error {
 	taskIDs := fs.String("tasks", "", "comma separated problem ids")
 	solutions := fs.String("solutions", "", "comma separated solution numbers, e.g. 1,2,5")
 	workers := fs.Int("workers", 3, "pairs processed in parallel")
-	seeds := fs.Int("seeds", 40, "generator samples per verification round")
+	seeds := fs.Int("seeds", 300, "generator samples per verification round, bounded by -round-budget")
+	roundBudget := fs.Duration("round-budget", 2*time.Minute, "wall clock for sampling and gating one verification round")
 	rounds := fs.Int("rounds", 2, "verification rounds per strategy")
 	maxStrategies := fs.Int("max-strategies", 4, "strategies tried per pair")
 	budget := fs.Duration("pair-budget", 12*time.Minute, "wall clock per pair")
@@ -333,6 +334,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		Store:         st,
 		LLM:           client,
 		MaxSeeds:      *seeds,
+		RoundBudget:   *roundBudget,
 		Rounds:        *rounds,
 		MaxStrategies: *maxStrategies,
 		PairBudget:    *budget,

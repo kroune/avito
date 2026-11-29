@@ -2,6 +2,7 @@ package spec
 
 import (
 	"context"
+	"fmt"
 	"errors"
 	"os"
 	"os/exec"
@@ -404,5 +405,59 @@ func TestMutations(t *testing.T) {
 	}
 	if got, ok := loneCR("12\n14\n"); !ok || got != "12\r14\n" {
 		t.Fatalf("loneCR = %q %v", got, ok)
+	}
+}
+
+// A spec installed against another harness must be re-installed by Cached
+// without a model, and Ensure (which holds the task lock) must not deadlock
+// on it.
+func TestStaleHarnessReinstallDoesNotDeadlock(t *testing.T) {
+	requireCXX(t)
+	dir := t.TempDir()
+	s := &Synth{Runner: &fakeRunner{}, Dir: filepath.Join(dir, "specs")}
+	task := fiveTask()
+	src := filepath.Join(dir, "spec.cpp")
+	if err := os.WriteFile(src, []byte(GoodSpec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin, err := s.Install(context.Background(), task, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Forge a manifest that points at a version built against another harness.
+	raw, _ := os.ReadFile(s.manifestPath(task.ID))
+	version := strings.TrimSpace(string(raw))
+	stale := strings.TrimSuffix(version, "-"+HarnessHash()) + "-000000000000"
+	oldDir := filepath.Dir(bin)
+	newDir := filepath.Join(filepath.Dir(oldDir), stale)
+	if err := os.Rename(oldDir, newDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{".cpp", ".spec"} {
+		from := filepath.Join(newDir, fmt.Sprintf("%d-%s%s", task.ID, version, name))
+		to := filepath.Join(newDir, fmt.Sprintf("%d-%s%s", task.ID, stale, name))
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeAtomic(s.manifestPath(task.ID), []byte(stale+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() {
+		p, err := s.Ensure(context.Background(), task)
+		if err != nil {
+			done <- "error: " + err.Error()
+			return
+		}
+		done <- p
+	}()
+	select {
+	case p := <-done:
+		if !strings.HasSuffix(filepath.Dir(p), "-"+HarnessHash()) {
+			t.Fatalf("not re-installed against the current harness: %s", p)
+		}
+	case <-time.After(2 * time.Minute):
+		t.Fatal("Ensure deadlocked on a stale spec")
 	}
 }

@@ -66,10 +66,11 @@ type Synth struct {
 	// is shared, so concurrent Ensure callers must use Result instead.
 	LastResult synth.Result
 
-	taskLocks    sync.Map // task ID -> *sync.Mutex, serialises live replacement
-	failureLocks sync.Map // task ID -> *sync.Mutex, serialises JSONL appends
-	resultMu     sync.Mutex
-	results      sync.Map // task ID -> synth.Result of the latest synthesis
+	taskLocks      sync.Map // task ID -> *sync.Mutex, serialises live replacement
+	failureLocks   sync.Map // task ID -> *sync.Mutex, serialises JSONL appends
+	reinstallLocks sync.Map // task ID -> *sync.Mutex, serialises harness re-installs
+	resultMu       sync.Mutex
+	results        sync.Map // task ID -> synth.Result of the latest synthesis
 }
 
 // Result returns the outcome of the latest synthesis of one task. It is safe
@@ -155,7 +156,10 @@ func (s *Synth) Cached(t model.Task) string {
 		// Built against another embedded harness: the executable's generator
 		// or validator differs from what the Go side expects. Recompile the
 		// retained source once; no model call is involved.
-		mu := s.taskLock(t.ID)
+		// Not the task lock: Ensure calls Cached while holding it. Install
+		// publishes atomically, so two reinstalls of the same source only
+		// cost a duplicate compile.
+		mu := lockMap(&s.reinstallLocks, t.ID)
 		mu.Lock()
 		p := s.reinstallStale(context.Background(), t)
 		mu.Unlock()

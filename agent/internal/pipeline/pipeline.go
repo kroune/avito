@@ -53,8 +53,13 @@ type Options struct {
 	// unlimited. Misses are what blow a quota: a pair that resists costs five
 	// to ten times a pair that falls, so the cap is what makes a full pass over
 	// every pair affordable before the leftovers get the remaining budget.
-	PairTokens    int
-	MaxSeeds      int // generator samples per verification round
+	PairTokens int
+	MaxSeeds   int // generator samples per verification round
+	// RoundBudget bounds the wall clock of one verification round's
+	// sampling and gating. Small inputs gate in milliseconds, so hundreds of
+	// seeds cost nothing; a 1 MiB timeout attack gates in seconds, and the
+	// budget, not the seed count, is what stops it. Default 2 minutes.
+	RoundBudget   time.Duration
 	Rounds        int // feedback rounds per strategy
 	MaxStrategies int // strategies tried per pair
 	PairBudget    time.Duration
@@ -114,6 +119,9 @@ func (o *Options) defaults() {
 	}
 	if o.GenTimeout <= 0 {
 		o.GenTimeout = 60 * time.Second
+	}
+	if o.RoundBudget <= 0 {
+		o.RoundBudget = 2 * time.Minute
 	}
 }
 
@@ -405,34 +413,41 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 	// generator strategy with a literal case, and that answer is often the better
 	// one. The file extension decides, and a Python file that produces nothing
 	// falls back to being used as a case.
-	var inputs []string
-	var genErr string
 	kind := "literal"
+	next := func(i int) (string, string, bool) { // one literal case
+		if i > 0 {
+			return "", "", false
+		}
+		return path, "", true
+	}
 	if strings.HasSuffix(artifact, ".py") {
 		kind = "generator"
 		// Python is always a generator. A generator that produces nothing is a
 		// failed attempt, never a literal case: its source would be fed to the
 		// reference as input, and a lenient reader turns that into a false hack.
-		inputs, genErr = o.sampleGenerator(ctx, t, ws, path, st)
-	} else {
-		inputs = []string{path}
+		next = o.generatorSampler(ctx, t, ws, path)
 	}
-	if len(inputs) == 0 {
-		report := prompts.AttemptReport{Artifact: artifact, Strategy: st.Name}
-		if genErr != "" {
-			report.Rejected = "generator produced nothing: " + genErr
-		} else {
-			report.Rejected = "generator produced no output"
-		}
-		return []prompts.AttemptReport{report}, model.Candidate{}, false
-	}
+	deadline := time.Now().Add(o.RoundBudget)
 
 	var reports []prompts.AttemptReport
 	sanitized := 0
-	for i, in := range inputs {
-		if ctx.Err() != nil {
+	produced, dup := 0, 0
+	lastGenErr := ""
+	for i := 0; i < o.MaxSeeds; i++ {
+		if ctx.Err() != nil || time.Now().After(deadline) {
 			break
 		}
+		in, genErr, ok := next(i)
+		if genErr != "" {
+			lastGenErr = genErr
+		}
+		if !ok {
+			break
+		}
+		if in == "" {
+			continue
+		}
+		produced++
 		raw, err := os.ReadFile(in)
 		if err != nil {
 			continue
@@ -440,6 +455,7 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 		sum := sha256.Sum256(raw)
 		sha := hex.EncodeToString(sum[:12])
 		if !o.Store.MarkSeen(t.ID, target.Name, sha) {
+			dup++
 			continue
 		}
 
@@ -503,7 +519,50 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 			t.ID, shortName(t.ID, target.Name), rep.Artifact, rep.RefVerdict, rep.TargetVerdict, rep.CPUMs, false, rep.Rejected, rep.Outcome)
 		reports = append(reports, rep)
 	}
-	return reports, model.Candidate{}, false
+	if produced == 0 {
+		report := prompts.AttemptReport{Artifact: artifact, Strategy: st.Name}
+		if lastGenErr != "" {
+			report.Rejected = "generator produced nothing: " + lastGenErr
+		} else {
+			report.Rejected = "generator produced no output"
+		}
+		return []prompts.AttemptReport{report}, model.Candidate{}, false
+	}
+	if dup > 0 && len(reports) == 0 {
+		return []prompts.AttemptReport{{Artifact: artifact, Strategy: st.Name,
+			Rejected: fmt.Sprintf("every one of %d generated inputs had already been tried on this target; the generator ignores its seed or repeats a tiny space", produced)}}, model.Candidate{}, false
+	}
+	return compactReports(reports, dup), model.Candidate{}, false
+}
+
+// compactReports keeps the feedback readable when a round sampled hundreds
+// of seeds: the first few reports in full, then one summary line. Every
+// report still counts as an attempt for the token/attempt statistics.
+func compactReports(reports []prompts.AttemptReport, dup int) []prompts.AttemptReport {
+	const keep = 6
+	if len(reports) <= keep {
+		return reports
+	}
+	same, differ, refBad, slowest := 0, 0, 0, int64(0)
+	for _, r := range reports[keep:] {
+		switch {
+		case r.RefVerdict != model.VerdictOK:
+			refBad++
+		case strings.Contains(r.Outcome, "same answer"):
+			same++
+		default:
+			differ++
+		}
+		if r.CPUMs > slowest {
+			slowest = r.CPUMs
+		}
+	}
+	summary := prompts.AttemptReport{
+		Artifact: fmt.Sprintf("%d more seeds", len(reports)-keep), Strategy: reports[0].Strategy,
+		RefVerdict: model.VerdictOK, TargetVerdict: model.VerdictOK, CPUMs: slowest, TLMS: reports[0].TLMS, TLNeedMS: reports[0].TLNeedMS,
+		Outcome: fmt.Sprintf("%d same answer as the reference, %d differ without proof, %d reference failures, %d duplicates of earlier inputs; slowest target run %d ms", same, differ, refBad, dup, slowest),
+	}
+	return append(reports[:keep:keep], summary)
 }
 
 func (o *Options) maxSanitized() int {
@@ -720,28 +779,27 @@ func removeLegacySpecFiles(root string) error {
 	return nil
 }
 
-// sampleGenerator runs a generator for a range of seeds and returns the produced
-// input files. One LLM answer therefore yields many independent candidates,
-// which is what keeps the token cost per pair constant.
-func (o *Options) sampleGenerator(ctx context.Context, t model.Task, ws *agent.Workspace, genPath string, st prompts.Strategy) ([]string, string) {
+// generatorSampler runs a generator lazily, one seed per call, so the round
+// can stop on the first hit or when its wall budget ends instead of producing
+// every input up front. It returns the input path, a generator error for the
+// seed (the first seed failing means a broken generator and ends the
+// sampling), and whether sampling may continue.
+func (o *Options) generatorSampler(ctx context.Context, t model.Task, ws *agent.Workspace, genPath string) func(int) (string, string, bool) {
 	outDir := filepath.Join(ws.Root, "cases")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return nil, err.Error()
+		return func(int) (string, string, bool) { return "", err.Error(), false }
 	}
-	var paths []string
-	var lastErr string
-	for seed := 0; seed < o.MaxSeeds; seed++ {
+	return func(seed int) (string, string, bool) {
 		if ctx.Err() != nil {
-			break
+			return "", "", false
 		}
 		out := filepath.Join(outDir, fmt.Sprintf("case-%03d.in", seed))
 		f, err := os.Create(out)
 		if err != nil {
-			return paths, err.Error()
+			return "", err.Error(), false
 		}
-		seedStr := fmt.Sprintf("%d", seed)
 		cctx, cancel := context.WithTimeout(ctx, o.GenTimeout)
-		cmd := exec.CommandContext(cctx, runner.PythonPath(), genPath, seedStr)
+		cmd := exec.CommandContext(cctx, runner.PythonPath(), genPath, fmt.Sprintf("%d", seed))
 		agent.IsolateProcess(cmd)
 		cmd.Dir = ws.Root
 		cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
@@ -752,32 +810,26 @@ func (o *Options) sampleGenerator(ctx context.Context, t model.Task, ws *agent.W
 		cancel()
 		f.Close()
 		if runErr != nil {
-			lastErr = strings.TrimSpace(stderr.String())
-			if len(lastErr) > 200 {
-				lastErr = lastErr[:200]
+			msg := strings.TrimSpace(stderr.String())
+			if len(msg) > 200 {
+				msg = msg[:200]
 			}
 			_ = os.Remove(out)
 			// A generator that fails on the first seed is broken; failing on a
 			// later one is normal for edge-case families.
-			if seed == 0 {
-				return nil, lastErr
-			}
-			continue
+			return "", msg, seed > 0
 		}
 		st, err := os.Stat(out)
 		if err != nil || st.Size() == 0 {
 			_ = os.Remove(out)
-			continue
+			return "", "", true
 		}
 		if t.Limits.MaxInputB > 0 && st.Size() > int64(t.Limits.MaxInputB) {
 			_ = os.Remove(out)
-			lastErr = fmt.Sprintf("generated %d bytes, above the statement limit", st.Size())
-			continue
+			return "", fmt.Sprintf("generated %d bytes, above the statement limit", st.Size()), true
 		}
-		paths = append(paths, out)
+		return out, "", true
 	}
-	_ = st
-	return paths, lastErr
 }
 
 // harvestArtifact picks the most plausible artifact left in a workspace whose
