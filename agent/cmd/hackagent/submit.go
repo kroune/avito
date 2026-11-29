@@ -9,8 +9,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hackagent/internal/model"
@@ -56,12 +59,24 @@ func cmdSubmit(ctx context.Context, args []string) error {
 	return submissionWatch(ctx, st, service, *interval)
 }
 
+// onInvalidTest is called with the task id and the SHA-256 of an input the
+// judge called INVALID_TEST. The run installs a handler that repairs the
+// task's spec; `submit` alone only logs.
+var onInvalidTest func(taskID int, pair, inputSHA string)
+
 func submissionCycle(ctx context.Context, st *store.Store, service *submit.Service) error {
 	report, err := service.Tick(ctx, func(view submit.QueueState) error {
 		return prepareSubmissionInputs(st, service.InputDir(), view)
 	})
 	for _, verdict := range report.Verdicts {
 		log.Printf("server verdict %s (%s): %s", verdict.Pair, verdict.SubmissionID, strings.Join(verdict.Statuses, ", "))
+		if onInvalidTest != nil && slices.Contains(verdict.Statuses, submit.StatusInvalidTest) {
+			if id, _, ok := strings.Cut(verdict.Pair, "-"); ok {
+				if taskID, perr := strconv.Atoi(id); perr == nil {
+					onInvalidTest(taskID, verdict.Pair, verdict.InputSHA256)
+				}
+			}
+		}
 	}
 	if len(report.Submitted) > 0 {
 		log.Printf("submitted %d input(s): %s", len(report.Submitted), strings.Join(report.Submitted, ", "))
@@ -116,11 +131,24 @@ type submissionCandidate struct {
 // prepareSubmissionInputs selects one current input per pair. A pending input
 // stays selected until its verdict arrives; a declined input is never selected
 // again, so the next best locally verified candidate takes its place.
+// taskHold lists tasks whose submissions are paused: the judge called one of
+// their inputs INVALID_TEST, so the spec is wrong and every candidate it
+// accepted is suspect until a corrected spec has re-validated them.
+var taskHold sync.Map // task ID -> reason
+
+func holdTask(taskID int, reason string) { taskHold.Store(taskID, reason) }
+func releaseTask(taskID int)             { taskHold.Delete(taskID) }
+func taskHeld(taskID int) bool {
+	_, ok := taskHold.Load(taskID)
+	return ok
+}
+
 func prepareSubmissionInputs(st *store.Store, out string, view submit.QueueState) error {
 	all, err := st.Accepted()
 	if err != nil {
 		return err
 	}
+	all = slices.DeleteFunc(all, func(c model.Candidate) bool { return taskHeld(c.TaskID) })
 	// A pair whose model attack has ended without a proof is allowed its best
 	// near miss. While the attack is still running, only proofs go out, so a
 	// fallback never pre-empts a proof that may arrive a minute later.
@@ -134,7 +162,7 @@ func prepareSubmissionInputs(st *store.Store, out string, view submit.QueueState
 	}
 	for _, c := range fallbacks {
 		pair := model.SubmissionPair(c.TaskID, c.Target)
-		if hasProof[pair] || !st.Finished(c.TaskID, c.Target) {
+		if hasProof[pair] || !st.Finished(c.TaskID, c.Target) || taskHeld(c.TaskID) {
 			continue
 		}
 		all = append(all, c)

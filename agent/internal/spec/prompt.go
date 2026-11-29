@@ -154,6 +154,7 @@ func taskPrompt(t model.Task, st *state) string {
 		b.WriteString(fence("text", sm.Output))
 		b.WriteString("\n\n")
 	}
+	b.WriteString(PromiseSection(Promises(t.Statement)))
 	fmt.Fprintf(&b, "## Author's solution\n\ncorrect%s, runnable as ./correct.sh; quoted here so you need not read it back:\n\n", extOf(t.Correct.Lang))
 	b.WriteString(fence(fenceLangOf(t.Correct.Lang), t.Correct.Source))
 	b.WriteString("\n\nUse it to confirm token meaning and estimate safe profile sizes, not to relax statement constraints.\n\n")

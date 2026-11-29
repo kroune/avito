@@ -253,6 +253,31 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		res.Candidate.Score = 100 + 10*res.Candidate.Evidence.Margin
 
 	case model.VerdictRE, model.VerdictML:
+		if targetRes.Verdict == model.VerdictRE && !strings.HasSuffix(string(norm), "\n\n") {
+			// Judge quirk, measured in the final stage: on "0\n" four Python
+			// solutions that read a second line crashed here with EOFError
+			// and were NOT_HACKED there, while a solution with a real logic
+			// bug on the same bytes was HACKED. The judge evidently feeds
+			// the input with a trailing blank line, so a crash that the
+			// padded input does not reproduce is not a proof.
+			padded := canonPath + ".padded"
+			if werr := os.WriteFile(padded, append(append([]byte(nil), norm...), '\n'), 0o644); werr == nil {
+				again, rerr := g.Runner.Run(ctx, runner.Spec{Sol: target, Input: padded, Limits: t.Limits})
+				_ = os.Remove(padded)
+				if rerr == nil && again.Verdict != model.VerdictRE {
+					res.Reason = "target crashes on the exact bytes but not with a trailing blank line, which is what the judge feeds (EOF on a missing line is not reproduced there)"
+					res.Candidate.Evidence.TargetVerdict = again.Verdict
+					res.Kind = RejectTarget
+					if again.Verdict == model.VerdictOK {
+						if _, same := runner.Compare(ref.Stdout, again.Stdout); same {
+							return res, nil
+						}
+						res.Reason += "; the padded run's output differs from the reference, resubmit with the blank line"
+					}
+					return res, nil
+				}
+			}
+		}
 		res.Accepted = true
 		// A crash is the strongest evidence: it cannot be explained by a checker
 		// difference. Memory failures on a huge input are slightly weaker.

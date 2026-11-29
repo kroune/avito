@@ -18,6 +18,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -504,6 +506,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		}
 		log.Printf("task %d: NO SPEC after %s of retries; its pairs will be reported as unproven", t.ID, *specWall)
 	}
+	runCtx := ctx
 	err = forEachTask(ctx, distinct, *workers, func(ctx context.Context, t model.Task) error {
 		started := time.Now()
 		path, err := specs.Ensure(ctx, t)
@@ -518,7 +521,9 @@ func cmdRun(ctx context.Context, args []string) error {
 			specWG.Add(1)
 			go func() {
 				defer specWG.Done()
-				ensureSpec(ctx, t)
+				// The run's context, not forEachTask's: that one is
+				// cancelled as soon as the first round is over.
+				ensureSpec(runCtx, t)
 			}()
 			return nil
 		}
@@ -532,6 +537,84 @@ func cmdRun(ctx context.Context, args []string) error {
 	gate.ValidatorFor = specs.Cached
 	gate.Validate = spec.Validate
 	opts.SpecFor = specs.Cached
+
+	// The judge is the final validator. When it calls an input INVALID_TEST
+	// the spec accepted something the statement forbids, so the task's
+	// submissions pause, the spec is re-synthesised with the rejected bytes
+	// as the failure to diagnose, every stored candidate of the task is
+	// re-validated against the corrected spec, and only then do submissions
+	// resume. Without this, one missed promise burns one submission per
+	// pair per cycle (task 4 of the final: 6 INVALID_TEST in two minutes).
+	var repairMu sync.Mutex
+	repairing := map[int]bool{}
+	byID := map[int]model.Task{}
+	for _, t := range distinct {
+		byID[t.ID] = t
+	}
+	onInvalidTest = func(taskID int, pair, inputSHA string) {
+		t, ok := byID[taskID]
+		if !ok {
+			return
+		}
+		holdTask(taskID, "judge: INVALID_TEST on "+pair)
+		repairMu.Lock()
+		if repairing[taskID] {
+			repairMu.Unlock()
+			return
+		}
+		repairing[taskID] = true
+		repairMu.Unlock()
+		specWG.Add(1)
+		go func() {
+			defer specWG.Done()
+			defer func() {
+				repairMu.Lock()
+				delete(repairing, taskID)
+				repairMu.Unlock()
+			}()
+			input := ""
+			if c, found := candidateBySHA(st, taskID, inputSHA); found {
+				if raw, rerr := os.ReadFile(c.InputPath); rerr == nil {
+					input = string(raw)
+				}
+			}
+			log.Printf("task %d: judge rejected %s as INVALID_TEST; submissions paused, spec being repaired", taskID, pair)
+			f := spec.Failure{Time: time.Now(), Source: "judge", Case: "judge validator: INVALID_TEST",
+				Want: "the judge's validator accepts every input this spec generates; it rejected this one, so the spec misses a statement promise (re-read the numbered promises and the input format) or mis-reads the format",
+				Got:  "INVALID_TEST for " + pair, Input: input}
+			deadline := time.Now().Add(*specWall)
+			for round := 1; ctx.Err() == nil && time.Now().Before(deadline); round++ {
+				path, err := specs.Resynth(ctx, t, f)
+				if ctx.Err() != nil {
+					return
+				}
+				if err == nil {
+					log.Printf("task %d: spec repaired after judge rejection: %s", taskID, path)
+					break
+				}
+				log.Printf("task %d: spec repair round %d failed: %v", taskID, round, err)
+			}
+			current := specs.Cached(t)
+			if current == "" {
+				log.Printf("task %d: no spec after repair; submissions stay paused", taskID)
+				return
+			}
+			dropped := 0
+			_ = st.Rewrite(taskID, func(c model.Candidate) (model.Candidate, bool) {
+				if !c.Accepted && !c.Fallback {
+					return c, true
+				}
+				ok, _, verr := spec.Validate(ctx, current, c.InputPath)
+				if verr != nil || !ok {
+					dropped++
+					return c, false
+				}
+				return c, true
+			})
+			log.Printf("task %d: re-validated stored candidates against the repaired spec, dropped %d; submissions resumed", taskID, dropped)
+			releaseTask(taskID)
+		}()
+	}
 
 	serverCtx, stopServerWatch := context.WithCancel(ctx)
 	defer stopServerWatch()
@@ -1543,4 +1626,27 @@ func cmdJudge(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("hacked %d of %d\n", hacks, len(results))
 	return nil
+}
+
+// candidateBySHA finds a stored candidate of a task by the SHA-256 of its
+// input bytes, which is how the submission state identifies inputs.
+func candidateBySHA(st *store.Store, taskID int, sha string) (model.Candidate, bool) {
+	all, err := st.LoadAll(taskID)
+	if err != nil {
+		return model.Candidate{}, false
+	}
+	for _, c := range all {
+		if c.InputSHA == sha {
+			return c, true
+		}
+		raw, rerr := os.ReadFile(c.InputPath)
+		if rerr != nil {
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		if hex.EncodeToString(sum[:]) == sha {
+			return c, true
+		}
+	}
+	return model.Candidate{}, false
 }

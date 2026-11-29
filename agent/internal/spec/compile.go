@@ -101,7 +101,7 @@ func Compile(ctx context.Context, sourcePath, outputPath string) error {
 
 	cctx, cancel := context.WithTimeout(ctx, CompileTimeout)
 	defer cancel()
-	args := []string{"-std=c++17", "-O2", "-pipe", "-I", dir, absSource}
+	args := []string{"-std=c++17", "-O2", "-pipe", "-w", "-Wno-psabi", "-I", dir, absSource}
 	args = append(args, objects...)
 	args = append(args, "-o", absOutput)
 	cmd := exec.CommandContext(cctx, runner.CXX(), args...)
@@ -193,7 +193,7 @@ func compileHarnessCommand(ctx context.Context) (string, []string, error) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, CompileTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, runner.CXX(), "-std=c++17", "-O2", "-pipe", "-I", dir,
+	cmd := exec.CommandContext(cctx, runner.CXX(), "-std=c++17", "-O2", "-pipe", "-w", "-Wno-psabi", "-I", dir,
 		"-c", filepath.Join(dir, "main.cpp"), filepath.Join(dir, "validator.cpp"), filepath.Join(dir, "generator.cpp"))
 	agent.IsolateProcess(cmd)
 	cmd.Dir = dir

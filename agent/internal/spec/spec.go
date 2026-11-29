@@ -282,6 +282,20 @@ func (s *Synth) specWith(current *Failure) synth.Spec {
 		System: systemPrompt,
 		Task:   func(t model.Task, st any) string { return taskPrompt(t, st.(*state)) },
 		Validate: func(ctx context.Context, t model.Task, st any, artifact string) error {
+			if src, rerr := os.ReadFile(artifact); rerr == nil {
+				promises := Promises(t.Statement)
+				if missing := MissingPromises(string(src), promises); len(missing) > 0 {
+					var lines []string
+					for _, tag := range missing {
+						var k int
+						fmt.Sscanf(tag, "P%d", &k)
+						lines = append(lines, tag+": "+promises[k-1])
+					}
+					return &CaseError{Case: "promises / coverage",
+						Want: "every numbered promise of the statement is referenced in spec.cpp: an io.ensure whose reason starts with the tag, or a `// Pk: implied by ...` comment naming the call that enforces it (or why it does not constrain the input)",
+						Got:  "no mention of " + strings.Join(lines, "; ")}
+				}
+			}
 			binary := artifact + ".bin"
 			if err := Compile(ctx, artifact, binary); err != nil {
 				var compileErr *CompileError

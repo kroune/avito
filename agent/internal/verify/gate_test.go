@@ -384,3 +384,43 @@ func TestNormalize(t *testing.T) {
 		}
 	}
 }
+
+// paddedRunner answers RE on the exact bytes and OK once a blank line is
+// appended, the way a Python solution that reads a missing line behaves.
+type paddedRunner struct {
+	fakeRunner
+	paddedOut string
+}
+
+func (r *paddedRunner) Run(ctx context.Context, spec runner.Spec) (model.RunResult, error) {
+	r.calls = append(r.calls, spec.Sol.Name)
+	if spec.Sol.Name != "1-1" {
+		return model.RunResult{Verdict: model.VerdictOK, Stdout: "\n"}, nil
+	}
+	raw, _ := os.ReadFile(spec.Input)
+	if strings.HasSuffix(string(raw), "\n\n") {
+		return model.RunResult{Verdict: model.VerdictOK, Stdout: r.paddedOut}, nil
+	}
+	return model.RunResult{Verdict: model.VerdictRE, Stderr: "EOFError: EOF when reading a line"}, nil
+}
+
+func TestGateDiscardsCrashTheJudgeWouldNotReproduce(t *testing.T) {
+	dir := t.TempDir()
+	in := writeInput(t, dir, "0\n")
+	// Judge-measured: the padded run matches the reference, so the crash
+	// is not a proof.
+	g := withSpec(&Gate{Runner: &paddedRunner{paddedOut: "\n"}})
+	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "case_handcrafted", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Accepted || !strings.Contains(res.Reason, "trailing blank line") {
+		t.Fatalf("EOF crash must not be a proof: accepted=%v reason=%q", res.Accepted, res.Reason)
+	}
+	// A crash that survives the padding is still a crash.
+	f := &fakeRunner{byName: map[string]model.RunResult{"1-1": {Verdict: model.VerdictRE, Stderr: "segfault"}}}
+	res, err = withSpec(&Gate{Runner: f}).Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "case_handcrafted", dir)
+	if err != nil || !res.Accepted {
+		t.Fatalf("real crash must stay a proof: %v %q", err, res.Reason)
+	}
+}
