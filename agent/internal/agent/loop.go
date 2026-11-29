@@ -42,6 +42,9 @@ type Loop struct {
 	// default 3 × MaxResultChars. Results past the budget are replaced by a
 	// one-line notice.
 	MaxTurnResultChars int
+	// WorkDir is the absolute path of the session's workspace, stated at the
+	// top of the task message when set.
+	WorkDir string
 	// MaxInputTokens stops a Step once the session has consumed this many
 	// input tokens in total; zero means unlimited. Near the cap the model is
 	// told to finish so the work done so far is not lost.
@@ -93,6 +96,12 @@ func NewSession(l *Loop, system, first string) *Session {
 	}
 	if l.MaxTurnResultChars <= 0 {
 		l.MaxTurnResultChars = 3 * l.MaxResultChars
+	}
+	// The working directory is stated with its real path at the top of the
+	// task: prompts that only said "the scratch directory" had the model
+	// guessing a path (cd /scratch, cd /testbed) and losing a turn.
+	if l.WorkDir != "" {
+		first = "Working directory: " + l.WorkDir + " (every bash command starts here; use relative paths, do not cd elsewhere).\n\n" + first
 	}
 	s := &Session{
 		l: l,

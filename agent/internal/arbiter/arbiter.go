@@ -116,6 +116,7 @@ func (a *LLM) Review(ctx context.Context, t model.Task, spec synth.Spec, _ any, 
 	loop := &agent.Loop{
 		LLM:      a.Client,
 		Tools:    ws.Tools(),
+		WorkDir:  ws.Root,
 		MaxTurns: maxTurns,
 		MaxWall:  wall,
 		Log:      a.Logf,

@@ -138,6 +138,7 @@ func Run(ctx context.Context, o Options, t model.Task, spec Spec, wsDir string) 
 	loop := &agent.Loop{
 		LLM:            o.LLM,
 		Tools:          ws.Tools(),
+		WorkDir:        ws.Root,
 		MaxTurns:       maxTurns,
 		MaxWall:        wall,
 		MaxInputTokens: maxInput,

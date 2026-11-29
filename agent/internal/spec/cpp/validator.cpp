@@ -43,8 +43,7 @@ public:
         }
         // Strict testlib deliberately does not skip blanks itself. The IO
         // abstraction owns separators, so specs never need readSpace calls.
-        skipHorizontalBlanks();
-        std::string raw = input_.readToken();
+        std::string raw = readTokenAt(name);
         // '+' is numeric grammar, not a blanket byte-rule for string tokens.
         // token() may quite legitimately declare an alphabet containing '+'.
         ensure(!raw.empty() && raw[0] != '+',
@@ -102,8 +101,7 @@ public:
                       const std::string& name) override {
         checkTokenArguments(minLength, maxLength, alphabet);
         trace(name, minLength, maxLength);
-        skipHorizontalBlanks();
-        std::string value = input_.readToken();
+        std::string value = readTokenAt(name);
         ensure(static_cast<int>(value.size()) >= minLength &&
                    static_cast<int>(value.size()) <= maxLength,
                name + ": length " + std::to_string(value.size()) + " outside [" +
@@ -150,13 +148,25 @@ public:
         skipHorizontalBlanks();
         // The judge accepts a missing final newline. If more tokens are
         // required, their subsequent read still fails at EOF.
-        if (!input_.eof()) {
-            input_.readEoln();
+        if (input_.eof()) {
+            return;
         }
+        // testlib's eoln() consumes the newline when it finds one; its own
+        // message ("Expected EOLN") has no position, and the writer needs
+        // to see which line still had tokens.
+        if (!input_.eoln()) {
+            throw InputFailure("line " + std::to_string(line_) + ": expected end of line after \"" + last_ +
+                               "\" but found \"" + peekToken() + "\"; the spec's io.eoln() sits where the input has more tokens on the same line (compare the samples, not just the statement prose)");
+        }
+        ++line_;
     }
 
     void eof() override {
         skipHorizontalBlanks();
+        if (!input_.eof() && !input_.seekEof()) {
+            throw InputFailure("line " + std::to_string(line_) + ": expected end of input after \"" + last_ +
+                               "\" but found \"" + peekToken() + "\"; the input has more content than the spec reads");
+        }
         input_.readEof();
         mark_eof();
     }
@@ -187,7 +197,49 @@ private:
         }
     }
 
+    // peekToken shows what the stream holds next, for messages only: the
+    // characters are read and pushed back.
+    std::string peekToken() {
+        std::string out;
+        if (input_.eof()) {
+            return "<end of input>";
+        }
+        while (!input_.eof() && out.size() < 24) {
+            char c = input_.readChar();
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                input_.unreadChar(c);
+                break;
+            }
+            out.push_back(c);
+        }
+        for (std::size_t i = out.size(); i > 0; --i) {
+            input_.unreadChar(out[i - 1]);
+        }
+        return out;
+    }
+
+    // readTokenAt reads one token and records it for positional messages.
+    std::string readTokenAt(const std::string& name) {
+        skipHorizontalBlanks();
+        if (input_.eof()) {
+            throw InputFailure("line " + std::to_string(line_) + ": expected " + name + " but the input ended after \"" + last_ + "\"");
+        }
+        {
+            char c = input_.readChar();
+            input_.unreadChar(c);
+            if (c == '\n' || c == '\r') {
+                throw InputFailure("line " + std::to_string(line_) + ": expected " + name + " but the line ended after \"" + last_ +
+                                   "\"; the spec reads more tokens on this line than the input has (compare the samples, not just the statement prose)");
+            }
+        }
+        std::string raw = input_.readToken();
+        last_ = raw.size() > 24 ? raw.substr(0, 24) + "…" : raw;
+        return raw;
+    }
+
     InStream& input_;
+    int line_ = 1;
+    std::string last_ = "<start>";
 };
 
 std::string normalizedInput(const std::string& path) {

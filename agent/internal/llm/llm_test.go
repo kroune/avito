@@ -122,7 +122,7 @@ func TestBudgetCapsFollowProfile(t *testing.T) {
 		t.Fatalf("development profile must not block: %d", b.InPerHour)
 	}
 	t.Setenv("HACK_LLM_PROFILE", "contest")
-	if b := BudgetFromEnv(); b.InPerHour != 250_000 || b.InTotal != 1_900_000 {
+	if b := BudgetFromEnv(); b.InPerHour != 7_000_000 || b.InTotal != 9_500_000 {
 		t.Fatalf("contest caps %+v", b)
 	}
 }

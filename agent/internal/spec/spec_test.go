@@ -237,8 +237,8 @@ func TestRunHelpersAndValidatorExitContract(t *testing.T) {
 	}
 	dir := t.TempDir()
 	for body, want := range map[string]string{
-		"1 2 3 4\n":               "token expected",
-		"1 2 3 4 5 6\n":           "Expected EOLN",
+		"1 2 3 4\n":               "the line ended after",
+		"1 2 3 4 5 6\n":           "expected end of line",
 		"+1 2 3 4 5\n":            "plus sign",
 		"\n1 2 3 4 5\n":           "blank line",
 		"1 2 3 4 5\n\n6\n":        "blank line",

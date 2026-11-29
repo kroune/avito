@@ -1,5 +1,9 @@
 # hackagent
 
+Architecture notes. All relative paths below (`data/`, `internal/`, `cmd/`) are
+inside `agent/`; the setup and run procedure lives in
+`.agents/skills/hackagent-setup/SKILL.md`.
+
 Finds countertests for the wrong solutions of the contest's problems. For one
 pair (statement + one wrong solution) it produces one input on which that
 solution gives a wrong answer, crashes, runs out of memory, or exceeds the
@@ -238,7 +242,7 @@ API every 30 seconds and stores responses under `data/submissions/`.
 The server state is the only source of solved status used by `run`, Gate,
 fuzzer, cross-gating, `report` and LLM cancellation.
 
-Flags, their measured effect and where the raw data lives: `EXPERIMENTS.md`.
+Flags, their measured effect and where the raw data lives: `EXPERIMENTS.md` (this directory).
 
 ## Tests
 

@@ -344,6 +344,7 @@ func (o *Options) runStrategyInner(ctx context.Context, t model.Task, target mod
 	loop := &agent.Loop{
 		LLM:            o.LLM,
 		Tools:          ws.Tools(),
+		WorkDir:        ws.Root,
 		MaxTurns:       7,
 		MaxWall:        4 * time.Minute,
 		MaxResultChars: 3500,
