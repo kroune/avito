@@ -47,9 +47,9 @@ per step, rounds per strategy, strategies per pair, `-pair-tokens` and
 
 ## The gate (`internal/verify`)
 
-Produces a submission candidate only when: the synthesised validator accepts
-the input; the reference runs OK; and the target fails with a verdict the judge
-counts. This local acceptance is not a final hack result. A timeout needs
+Produces a submission candidate only when: the mandatory compiled C++ task
+spec accepts the input; the reference runs OK; and the target fails with a
+verdict the judge counts. This local acceptance is not a final hack result. A timeout needs
 CPU time of at least the per-language margin of `internal/verify/speed.go`
 (0.65 × the kill threshold for C++, 2.11 × for Python), measured on one local
 run. The contest server remains the final authority for TL, so the harness does
@@ -66,40 +66,66 @@ synthesised checker rejects the target's output.
 
 The gate never rewrites tokens: the proof is for the bytes that get
 submitted. It rejects, naming the rule, what the judge was measured to reject
-(BOM, NUL, non-ASCII, lone CR, blank line before the end, plus sign, a run of
-blanks beyond 100 KB) and normalises only what the judge ignores (CRLF and
+(BOM, NUL, non-ASCII, lone CR, blank line before the end, a run of blanks
+beyond 100 KB) and normalises only what the judge ignores (CRLF and
 trailing whitespace-only lines). A missing final newline is left missing: the
 judge accepts it, and adding one byte pushed a cap-sized input over the size
-cap, which is how a real proof got rejected by our own validator. A checker rejection of the target
+cap, which is how a real proof got rejected by our own validator. Numeric plus
+signs are rejected by the task spec's integer grammar; a declared string token
+such as `+` remains valid. A checker rejection of the target
 counts only after the same checker accepts the reference's own output on that
 input; otherwise the checker is distrusted for the run and the case is logged
 to `data/checkers/<id>.failures.jsonl`.
 
 ## Synthesised helpers (`internal/synth`, `checker`, `validator`)
 
-One input validator per task and one output checker per multi-answer task,
-written by the model and accepted only after a mechanical floor of acceptance
-cases. Checker synthesis also runs an LLM arbiter (planted-bug study: floor
-0/10, arbiter 6/10); validators do not (no bugs found, tokens ×3).
+One output checker per multi-answer task is written by the model and accepted
+only after a mechanical floor of acceptance cases. Checker synthesis also runs
+an LLM arbiter (planted-bug study: floor 0/10, arbiter 6/10). The historical
+standalone Python `internal/validator` and `hackagent validator` remain for
+ablation/history tooling only; they are not a Gate, Judge, replay or run
+fallback and are not a second source of input-format truth.
 
-## Task specs and the fuzzer (`internal/spec`, `internal/fuzz`, `internal/sched`)
+## Bidirectional C++ specs and the fuzzer (`internal/spec`, `internal/fuzz`, `internal/sched`)
 
-A spec is one Python module per task, `data/specs/<id>.py`, written by the
-model on top of the harness-owned `speclib.py` (embedded in the binary,
-reinstalled on every start): `validate(bytes)` over a strict testlib-style
-reader that implements the judge's measured byte rules, and
-`generate(seed, profile)` for the ordered profiles boundary_min, boundary_max,
-degenerate, tiny, small, random, max_size. The floor checks the samples, five
-byte-level mutations per sample, and for every profile five seeds: generate
-within 2 s, validate accepts, the reference survives within the limits, at
-least two seeds differ. The arbiter reviews by default. Every rejection, and
-every reference failure the fuzzer later hits, goes to
-`data/specs/<id>.failures.jsonl` and into the next writer's prompt; a
-reference failure during the run re-synthesises the spec with that input as
-a case the new validate must reject (at most twice per task per run). When a
-spec exists its validate replaces the plain validator in the gate; the plain
-one stays for ablation (`-specs=false`). The model workspace gets `spec.py`
-and `speclib.py` too.
+A task has exactly one task-specific input description: C++17 `void spec(IO&)`.
+The harness compiles that same function with `ValidatorIO` (testlib) and
+`GeneratorIO` (jngen). Complete immutable source/executable versions live under
+`data/specs/versions/<id>/<source-hash>/`; an atomically replaced
+`data/specs/<id>.current` manifest selects a coherent pair. Readers retain the
+old immutable pair while a new version is installed. Bounded integers/sizes,
+arrays, tokens, eoln/eof, DSU-checked trees and generic `ensure` therefore
+parse and emit the same format by construction. `if (io.is_gen())` is available
+for exceptional constructive output. Generation ensure failures use at most 64
+deterministic rejection-sampling attempts; process runtime and stdout are also
+bounded. The model never writes separate validator/generator functions.
+
+The harness owns profiles boundary_min, boundary_max, degenerate, tiny, small,
+random and max_size. The floor checks samples and malformed mutations, then
+five seeds per profile: each seed is generated twice and must produce identical
+bytes within 2 s, output within the size cap, acceptance by the same spec in
+ValidatorIO mode, reference survival
+within task limits, and seed variety. Synthesis has a configurable bounded
+retry policy (`run -spec-attempts`, `spec -attempts`; three full attempts by
+default), concrete compiler/case feedback, and an optional LLM arbiter (enabled by default). A missing or failed spec
+stops production work; spec execution errors fail closed and can never produce
+a locally Accepted candidate.
+
+Every rejection goes to `data/specs/<id>.failures.jsonl`; the last 12 and the
+current failing bytes are shown to the writer. Generator execution failures,
+validation disagreement/errors and reference failures all invoke bounded
+resynthesis (at most twice per task per run by default). The current case is a
+diagnosis input, not an automatic must-reject case. Per-task synthesis locks,
+process-unique workspaces, and atomic manifest replacement keep live artifacts
+coherent, including across concurrent hackagent processes. Attack
+workspaces receive `spec` and `spec.cpp` and use `./spec validate` or
+`./spec gen`; no Python spec library is seeded.
+
+testlib 0.9.52 and jngen 0.1 (upstream commit
+`8d1e33be29d6c38d7e0777c54fc380d5084e6105`) are vendored under
+`internal/spec/cpp/vendor` with hashes and licenses. They are embedded in the
+Go binary and materialized only for compilation, so judged runs download
+nothing.
 
 Runner slots are shared through `internal/sched`: gate checks for model
 inputs take any free slot, fuzzer checks only slots beyond `-model-slots`, so
@@ -125,8 +151,8 @@ internal/agent       text-protocol tool loop with a scratch workspace
 internal/llm         OpenAI-compatible client with the token budget governor
 internal/prompts     strategy catalog and prompt builders
 internal/synth       generate-and-validate loop shared by checker, validator and spec
-internal/spec        task spec: speclib (strict reader, seeded generator), floor, failure history
-internal/fuzz        harness-side tests generator over the spec, feeds reference failures back
+internal/spec        one C++ spec(IO&) per task, testlib/jngen harness, floor, failure history
+internal/fuzz        harness-side generator; feeds generation, validation and reference failures back
 internal/sched       runner slots with a reserve for model-assisted gate checks
 internal/pipeline    per-pair orchestration, cross-gating, cancellation after server HACKED
 eval/baseline.go     the one-request baseline, same gate
@@ -139,7 +165,7 @@ cd agent && go build ./...
 echo -n '<hc_session>' > .hack_cookie
 go run ./cmd/hackagent fetch
 go run ./cmd/hackagent classify
-go run ./cmd/hackagent spec -task 3                       # task spec, cached under data/specs
+go run ./cmd/hackagent spec -task 3                       # C++ source + standalone spec under data/specs
 go run ./cmd/hackagent run -tasks 1 -solutions 1,2 -workers 2 -submit
 go run ./cmd/hackagent report
 go run ./cmd/hackagent gate -task 3 -input some.in        # against all five wrong solutions
@@ -163,8 +189,10 @@ task with no checker, a killed run whose true cost is only bounded from below).
 with nothing behind it; every judged file is kept under `data/judge/`.
 
 `tools/replaysite` replays the 92 downloaded submissions that carry a real
-verdict and prints the agreement matrix. It agrees on 88 of 92. The four it
-misses are the calibration itself: one stale generated validator for task 2,
+verdict and prints the agreement matrix. The historical pre-C++-spec replay
+agreed on 88 of 92; that number has not been rerun against the new mandatory
+spec architecture. The four misses were the calibration itself: one stale
+generated validator for task 2,
 and three inputs whose predicted time sits within 0.5% of the threshold, where
 the judge's own noise decides. That replay is what found the final-newline bug,
 the blank-run cap and the digit-length rule below.
@@ -188,4 +216,8 @@ Flags, their measured effect and where the raw data lives: `EXPERIMENTS.md`.
 ## Tests
 
 `go test ./...`. `runner` and `verify` run real Python and C++ children,
-`pipeline` drives a pair with a scripted model and runner.
+`pipeline` drives a pair with a scripted model and runner. `internal/spec`
+compiles reusable C++17 fixtures in both modes, including malformed input,
+determinism, generated-input revalidation, arrays/tokens/trees/ensure, custom
+constructive generation and bounded failures. C++ tests skip when g++ is
+unavailable.

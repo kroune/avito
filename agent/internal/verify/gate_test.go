@@ -69,7 +69,7 @@ func TestGateAcceptsTimeoutOnlyAboveMargin(t *testing.T) {
 				"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 				"1-1":       {Verdict: model.VerdictTL, CPUms: tc.cpu},
 			}}
-			g := &Gate{Runner: f, MinMargin: 1.4}
+			g := withSpec(&Gate{Runner: f, MinMargin: 1.4})
 			res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 			if err != nil {
 				t.Fatal(err)
@@ -95,7 +95,7 @@ func TestGateAcceptsCrashes(t *testing.T) {
 			"1-correct": {Verdict: model.VerdictOK},
 			"1-1":       {Verdict: verdict, Stderr: "Traceback"},
 		}}
-		g := &Gate{Runner: f}
+		g := withSpec(&Gate{Runner: f})
 		res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "case_handcrafted", dir)
 		if err != nil {
 			t.Fatal(err)
@@ -122,7 +122,7 @@ func TestGateSkipsPairSolvedBeforeCheck(t *testing.T) {
 	dir := t.TempDir()
 	in := writeInput(t, dir, "1\n")
 	f := &fakeRunner{}
-	g := &Gate{Runner: f, AlreadyProven: func(int, string) bool { return true }}
+	g := withSpec(&Gate{Runner: f, AlreadyProven: func(int, string) bool { return true }})
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 	if err != nil || res.Accepted || !strings.Contains(res.Reason, "already proven") {
 		t.Fatalf("solved pair must be discarded: result=%+v err=%v", res, err)
@@ -137,10 +137,10 @@ func TestGateSkipsTargetWhenPairIsSolvedDuringReference(t *testing.T) {
 	in := writeInput(t, dir, "1\n")
 	f := &fakeRunner{byName: map[string]model.RunResult{"1-correct": {Verdict: model.VerdictOK}}}
 	checks := 0
-	g := &Gate{Runner: f, AlreadyProven: func(int, string) bool {
+	g := withSpec(&Gate{Runner: f, AlreadyProven: func(int, string) bool {
 		checks++
 		return checks > 1
-	}}
+	}})
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 	if err != nil || res.Accepted {
 		t.Fatalf("pair solved during reference produced a result: %+v %v", res, err)
@@ -161,7 +161,7 @@ func TestGateRejectsTargetResultAfterParentCancellation(t *testing.T) {
 		}},
 		cancel: cancel,
 	}
-	g := &Gate{Runner: f}
+	g := withSpec(&Gate{Runner: f})
 	res, err := g.Check(ctx, testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("gate must return the parent cancellation, got result=%+v err=%v", res, err)
@@ -177,7 +177,7 @@ func TestGateRejectsReferenceFailure(t *testing.T) {
 	f := &fakeRunner{byName: map[string]model.RunResult{
 		"1-correct": {Verdict: model.VerdictRE, Stderr: "IndexError"},
 	}}
-	g := &Gate{Runner: f}
+	g := withSpec(&Gate{Runner: f})
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "case_handcrafted", dir)
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func TestGateAnswerModes(t *testing.T) {
 				"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 				"1-1":       {Verdict: model.VerdictOK, Stdout: tc.got},
 			}}
-			g := &Gate{Runner: f}
+			g := withSpec(&Gate{Runner: f})
 			task := testTask(tc.mode)
 			res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 			if err != nil {
@@ -233,8 +233,10 @@ func TestGateSizeLimit(t *testing.T) {
 	dir := t.TempDir()
 	in := writeInput(t, dir, strings.Repeat("1 ", 100))
 	f := &fakeRunner{}
-	g := &Gate{Runner: f, MaxInputBytes: 10}
-	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
+	g := withSpec(&Gate{Runner: f})
+	task := testTask(model.AnswerUnique)
+	task.Limits.MaxInputB = 10
+	res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +251,7 @@ func TestGateNormalisesOnlyWhatTheJudgeIgnores(t *testing.T) {
 	// they stay; CRLF and the trailing blank lines are the only changes.
 	in := writeInput(t, dir, "  1   2\t3\r\n4\r\n  \n\n")
 	f := &fakeRunner{byName: map[string]model.RunResult{"1-correct": {Verdict: model.VerdictOK}}}
-	g := &Gate{Runner: f}
+	g := withSpec(&Gate{Runner: f})
 	res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 	if err != nil {
 		t.Fatal(err)
@@ -285,7 +287,6 @@ func TestGateRejectsJudgeForbiddenByteShapes(t *testing.T) {
 		{"leading blank line", "\n1 2\n", "blank line 1"},
 		{"blank line between", "1\n\n2\n", "blank line 2"},
 		{"whitespace-only line between", "1\n \t\n2\n", "blank line 2"},
-		{"plus sign", "1 +2\n", "plus sign"},
 		{"blank run", "1" + strings.Repeat(" ", MaxBlankRun+1) + "2\n", "run of"},
 		{"only whitespace", " \n\n", "no tokens"},
 	}
@@ -293,7 +294,7 @@ func TestGateRejectsJudgeForbiddenByteShapes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			in := writeInput(t, dir, tc.in)
 			f := &fakeRunner{}
-			g := &Gate{Runner: f}
+			g := withSpec(&Gate{Runner: f})
 			res, err := g.Check(context.Background(), testTask(model.AnswerUnique), testTask(model.AnswerUnique).Wrong[0], in, "gen_families", dir)
 			if err != nil {
 				t.Fatal(err)
@@ -327,7 +328,7 @@ func TestCppMarginIsLooser(t *testing.T) {
 			"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 			"1-1":       {Verdict: model.VerdictTL, CPUms: tc.cpu},
 		}}
-		g := &Gate{Runner: f}
+		g := withSpec(&Gate{Runner: f})
 		res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 		if err != nil {
 			t.Fatal(err)
@@ -366,6 +367,7 @@ func TestNormalize(t *testing.T) {
 		{"1\n2\n\n", "1\n2\n", true},
 		{"1 2 \n \n", "1 2 \n", true},
 		{"007 -5\n", "007 -5\n", false},
+		{"+\n", "+\n", false}, // string plus signs are task grammar, not a byte rule
 	}
 	for _, tc := range cases {
 		got, changed, err := Normalize([]byte(tc.in))
@@ -376,7 +378,7 @@ func TestNormalize(t *testing.T) {
 			t.Fatalf("Normalize(%q) = %q changed=%v, want %q %v", tc.in, got, changed, tc.want, tc.changed)
 		}
 	}
-	for _, bad := range []string{"", "\n", "1\n\n2\n", "\r1\n", "+1\n", "\xff\n"} {
+	for _, bad := range []string{"", "\n", "1\n\n2\n", "\r1\n", "\xff\n"} {
 		if _, _, err := Normalize([]byte(bad)); err == nil {
 			t.Fatalf("Normalize(%q) must fail", bad)
 		}

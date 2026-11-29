@@ -68,9 +68,9 @@ type Options struct {
 	// issued for a model-produced input, so that the fuzzer's checks never
 	// delay them.
 	Sched *sched.Scheduler
-	// SpecFor returns the task's spec path, or "" when none exists. The spec
-	// and speclib are seeded into the model's workspace so it can validate
-	// its own cases and build generators on speclib.
+	// SpecFor returns the task's compiled C++ spec, or "" when none exists.
+	// The standalone executable and its single spec.cpp source are seeded into
+	// the attack workspace for validation and profile inspection.
 	SpecFor func(t model.Task) string
 	// FuzzStatus, when set, returns the fuzzer's snapshot for the attack
 	// prompt of one pair; nil means no fuzzer ran.
@@ -404,7 +404,7 @@ func (o *Options) verifyRound(ctx context.Context, t model.Task, target model.So
 		// Python is always a generator. A generator that produces nothing is a
 		// failed attempt, never a literal case: its source would be fed to the
 		// reference as input, and a lenient reader turns that into a false hack.
-		inputs, genErr = o.sampleGenerator(ctx, ws, path, st)
+		inputs, genErr = o.sampleGenerator(ctx, t, ws, path, st)
 	} else {
 		inputs = []string{path}
 	}
@@ -596,6 +596,9 @@ func oneLineStr(s string, n int) string {
 // and the statement. The model may still write its own helpers, but it no longer
 // has to reconstruct a reference to compare against.
 func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) error {
+	if err := removeLegacySpecFiles(ws.Root); err != nil {
+		return err
+	}
 	ext := func(lang string) string {
 		if lang == "cpp" {
 			return ".cpp"
@@ -634,20 +637,44 @@ func seedWorkspace(t model.Task, target model.Solution, ws *agent.Workspace) err
 	return nil
 }
 
-// seedSpec copies the task spec and speclib into the workspace, so the model
-// can run python3 spec.py validate on its own cases and import speclib.
+// seedSpec copies the standalone spec executable and its one C++ source. The
+// attack model can run ./spec validate case.in or ./spec gen SEED PROFILE;
+// there is no Python format library to import or reimplement.
 func seedSpec(specPath string, ws *agent.Workspace) error {
-	raw, err := os.ReadFile(specPath)
+	if err := removeLegacySpecFiles(ws.Root); err != nil {
+		return err
+	}
+	sourcePath := spec.SourceForBinary(specPath)
+	if sourcePath == "" {
+		return fmt.Errorf("not a compiled task spec path: %s", specPath)
+	}
+	binary, err := os.ReadFile(specPath)
 	if err != nil {
 		return err
 	}
-	for name, body := range map[string][]byte{"spec.py": raw, spec.SpecLibName: []byte(spec.SpecLib)} {
+	source, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return err
+	}
+	for name, item := range map[string]struct {
+		body []byte
+		mode os.FileMode
+	}{"spec": {binary, 0o755}, "spec.cpp": {source, 0o644}} {
 		path, err := ws.Resolve(name)
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(path, body, 0o644); err != nil {
+		if err := os.WriteFile(path, item.body, item.mode); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func removeLegacySpecFiles(root string) error {
+	for _, name := range []string{"spec.py", "speclib.py"} {
+		if err := os.Remove(filepath.Join(root, name)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove legacy Python spec %s: %w", name, err)
 		}
 	}
 	return nil
@@ -656,7 +683,7 @@ func seedSpec(specPath string, ws *agent.Workspace) error {
 // sampleGenerator runs a generator for a range of seeds and returns the produced
 // input files. One LLM answer therefore yields many independent candidates,
 // which is what keeps the token cost per pair constant.
-func (o *Options) sampleGenerator(ctx context.Context, ws *agent.Workspace, genPath string, st prompts.Strategy) ([]string, string) {
+func (o *Options) sampleGenerator(ctx context.Context, t model.Task, ws *agent.Workspace, genPath string, st prompts.Strategy) ([]string, string) {
 	outDir := filepath.Join(ws.Root, "cases")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err.Error()
@@ -702,7 +729,7 @@ func (o *Options) sampleGenerator(ctx context.Context, ws *agent.Workspace, genP
 			_ = os.Remove(out)
 			continue
 		}
-		if o.Gate.MaxInputBytes > 0 && st.Size() > int64(o.Gate.MaxInputBytes) {
+		if t.Limits.MaxInputB > 0 && st.Size() > int64(t.Limits.MaxInputB) {
 			_ = os.Remove(out)
 			lastErr = fmt.Sprintf("generated %d bytes, above the statement limit", st.Size())
 			continue
@@ -725,7 +752,10 @@ func harvestArtifact(root string, kind prompts.ArtifactKind) string {
 		"correct.py": true, "correct.cpp": true, "correct.sh": true, "correct.bin": true,
 		"target.py": true, "target.cpp": true, "target.sh": true, "target.bin": true,
 		"statement.md": true, "transcript.jsonl": true,
-		"spec.py": true, spec.SpecLibName: true,
+		"spec": true, "spec.cpp": true,
+		// Permanently exclude legacy executable Python format descriptions,
+		// including files left by a pre-migration workspace.
+		"spec.py": true, "speclib.py": true,
 	}
 	var bestGen, bestCase string
 	var genTime, caseTime time.Time

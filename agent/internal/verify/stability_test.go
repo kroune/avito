@@ -27,7 +27,7 @@ func TestRealTimeoutIsMeasuredNotGuessed(t *testing.T) {
 
 	l := runner.NewLocal(filepath.Join(dir, "bin"), dir)
 	l.CPUPaddingMS = 300
-	g := &Gate{Runner: l, MinMargin: 1.0}
+	g := withSpec(&Gate{Runner: l, MinMargin: 1.0})
 	task := model.Task{
 		ID:         1,
 		Limits:     model.Limits{TimeMS: 200, TLMS: 400},

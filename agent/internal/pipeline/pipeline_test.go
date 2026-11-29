@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"hackagent/internal/agent"
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/prompts"
@@ -84,6 +85,12 @@ func newOptions(t *testing.T, srvURL string, run *scriptRunner, dir string) *Opt
 	client := llm.New(llm.Config{BaseURL: srvURL, Model: "stub", MaxTokens: 1000},
 		&llm.Budget{InPerHour: 1 << 20, OutPerHour: 1 << 20, InTotal: 1 << 20, OutTotal: 1 << 20})
 	gate := &verify.Gate{Runner: run, MinMargin: 1.4}
+	// Most pair tests use a scripted runner and an explicit accepting spec
+	// fixture; the C++ spec integration test below installs the real runner.
+	gate.ValidatorFor = func(model.Task) string { return "/fixture/task.spec" }
+	gate.Validate = func(context.Context, string, string) (bool, string, error) {
+		return true, "ok", nil
+	}
 	return &Options{
 		WorkDir:       filepath.Join(dir, "work"),
 		Gate:          gate,
@@ -392,9 +399,39 @@ func TestRunPairContinuesAfterLocalCandidateUntilServerVerdict(t *testing.T) {
 	}
 }
 
+func TestReusedWorkspacePurgesAndNeverHarvestsLegacyPythonSpecs(t *testing.T) {
+	root := t.TempDir()
+	ws, err := agent.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"spec.py", "speclib.py"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("legacy executable Python"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := testTask()
+	if err := seedWorkspace(task, task.Wrong[0], ws); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"spec.py", "speclib.py"} {
+		if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Fatalf("legacy %s survived workspace reuse: %v", name, err)
+		}
+		// Even if a stale file is introduced between seeding and harvesting,
+		// it is permanently ineligible as an attack artifact.
+		if err := os.WriteFile(filepath.Join(root, name), []byte("stale"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := harvestArtifact(root, prompts.ArtifactGenerator); got != "" {
+		t.Fatalf("legacy Python spec harvested as %q", got)
+	}
+}
+
 func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
 	dir := t.TempDir()
-	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"from speclib import Gen\\ng = Gen(0)\\ng.line(1, 2)\\nimport sys\\nsys.stdout.buffer.write(g.bytes())\\n\"}}\n```"
+	write := "```tool\n{\"tool\":\"write\",\"args\":{\"path\":\"gen.py\",\"content\":\"print(1, 2, 3, 4, 5)\\n\"}}\n```"
 	finish := "```tool\n{\"tool\":\"finish\",\"args\":{\"artifact\":\"gen.py\"}}\n```"
 	srv, _ := scriptedLLM(t, []string{write, finish})
 	task := testTask()
@@ -403,14 +440,20 @@ func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
 		"1-1":       {Verdict: model.VerdictRE},
 	}}
 	opts := newOptions(t, srv.URL, run, dir)
-	specPath := filepath.Join(dir, "specs", "1.py")
+	specPath := filepath.Join(dir, "specs", "1.spec")
 	if err := os.MkdirAll(filepath.Dir(specPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(specPath, []byte(spec.GoodSpec), 0o644); err != nil {
+	sourcePath := filepath.Join(dir, "specs", "1.cpp")
+	if err := os.WriteFile(sourcePath, []byte(spec.GoodSpec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := spec.Compile(context.Background(), sourcePath, specPath); err != nil {
 		t.Fatal(err)
 	}
 	opts.SpecFor = func(model.Task) string { return specPath }
+	opts.Gate.ValidatorFor = func(model.Task) string { return specPath }
+	opts.Gate.Validate = spec.Validate
 	opts.FuzzStatus = func(model.Task, model.Solution) *prompts.FuzzStatus {
 		return &prompts.FuzzStatus{Running: true, Profiles: []prompts.FuzzProfile{{Name: "tiny", Tried: 7, Survived: 7}}}
 	}
@@ -420,7 +463,7 @@ func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
 		t.Fatalf("expected a local candidate, got %+v", res)
 	}
 	wsDir := filepath.Join(dir, "work", "1-1", "gen_families")
-	for _, name := range []string{"spec.py", "speclib.py"} {
+	for _, name := range []string{"spec", "spec.cpp"} {
 		if _, err := os.Stat(filepath.Join(wsDir, name)); err != nil {
 			t.Fatalf("%s must be seeded into the workspace: %v", name, err)
 		}
@@ -429,7 +472,7 @@ func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Fuzzer status", "| tiny | 7 | 7 |", "do not write a brute-force loop", "spec.py validate"} {
+	for _, want := range []string{"Fuzzer status", "| tiny | 7 | 7 |", "do not write a brute-force loop", "./spec validate"} {
 		if !strings.Contains(string(transcript), want) {
 			t.Fatalf("prompt lacks %q", want)
 		}
@@ -438,7 +481,7 @@ func TestRunPairSeedsSpecAndReportsFuzzerStatus(t *testing.T) {
 	if best.Artifact != "generator" {
 		t.Fatalf("artifact kind %q, want generator", best.Artifact)
 	}
-	if raw, _ := os.ReadFile(best.InputPath); string(raw) != "1 2\n" {
-		t.Fatalf("a generator built on speclib must produce the input: %q", raw)
+	if raw, _ := os.ReadFile(best.InputPath); string(raw) != "1 2 3 4 5\n" {
+		t.Fatalf("attack generator must produce the input: %q", raw)
 	}
 }

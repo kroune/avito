@@ -2,6 +2,7 @@ package fuzz
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -62,12 +63,7 @@ func setup(t *testing.T, run *fakeRunner) (*Fuzzer, *store.Store) {
 	if err := os.MkdirAll(sp.Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(sp.Path(1), []byte(spec.GoodSpec), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sp.Dir, spec.SpecLibName), []byte(spec.SpecLib), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	installTaskSpec(t, sp, spec.GoodSpec)
 	st, err := store.Open(filepath.Join(dir, "breakers"))
 	if err != nil {
 		t.Fatal(err)
@@ -75,6 +71,19 @@ func setup(t *testing.T, run *fakeRunner) (*Fuzzer, *store.Store) {
 	gate := &verify.Gate{Runner: run, MinMargin: 1.4, ValidatorFor: sp.Cached, Validate: spec.Validate}
 	f := &Fuzzer{Spec: sp, Gate: gate, Store: st, WorkDir: filepath.Join(dir, "work"), MaxInputs: 40, HeadStart: 50 * time.Millisecond, Logf: t.Logf, Sched: sched.New(2, 1)}
 	return f, st
+}
+
+func installTaskSpec(t *testing.T, sp *spec.Synth, body string) string {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "spec.cpp")
+	if err := os.WriteFile(source, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path, err := sp.Install(context.Background(), task(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestFuzzProvesSiblingWithoutModel(t *testing.T) {
@@ -130,10 +139,10 @@ func TestFuzzProvesSiblingWithoutModel(t *testing.T) {
 }
 
 func TestFuzzReferenceFailureFeedsBackIntoTheSpec(t *testing.T) {
-	// Values above 30 crash the reference: the boundary_max, random and
-	// max_size profiles are spec bugs; boundary_min, degenerate, tiny and
-	// small (values up to 30) are fine.
-	run := &fakeRunner{refCrashAbove: 30, byName: map[string]model.RunResult{
+	// Values above 100 crash the reference: boundary_max, random and max_size
+	// are spec bugs; boundary_min, tiny and small (values up to 100) are safe.
+	// Degenerate may hit either side and is deliberately not classified here.
+	run := &fakeRunner{refCrashAbove: 100, byName: map[string]model.RunResult{
 		"1-1": {Verdict: model.VerdictOK, Stdout: "1"},
 		"1-2": {Verdict: model.VerdictOK, Stdout: "1"},
 		"1-3": {Verdict: model.VerdictOK, Stdout: "1"},
@@ -158,11 +167,11 @@ func TestFuzzReferenceFailureFeedsBackIntoTheSpec(t *testing.T) {
 	}
 	for _, p := range snap.Profiles {
 		switch p.Name {
-		case "boundary_min", "degenerate", "tiny", "small":
+		case "boundary_min", "tiny", "small":
 			if p.Tried == 0 {
 				t.Fatalf("good profile %s was not drained: %+v", p.Name, p)
 			}
-		default:
+		case "boundary_max", "random", "max_size":
 			if p.Tried != 0 {
 				t.Fatalf("bad profile %s must be skipped after its first reference failure: %+v", p.Name, p)
 			}
@@ -171,6 +180,109 @@ func TestFuzzReferenceFailureFeedsBackIntoTheSpec(t *testing.T) {
 	raw, err := os.ReadFile(f.Spec.FailuresPath(1))
 	if err != nil || strings.Count(string(raw), "\n") < 2 {
 		t.Fatalf("failures must be recorded for the next synthesis: %q %v", raw, err)
+	}
+}
+
+func TestGenerationFailuresAreRecordedAndRepaired(t *testing.T) {
+	run := &fakeRunner{byName: map[string]model.RunResult{}}
+	f, _ := setup(t, run)
+	installTaskSpec(t, f.Spec, spec.ImpossibleSpec)
+	f.MaxResynth = 2
+	var failures []spec.Failure
+	f.Resynth = func(_ context.Context, _ model.Task, failure spec.Failure) (string, error) {
+		failures = append(failures, failure)
+		return "", context.DeadlineExceeded
+	}
+	f.Run(context.Background(), task(), nil)
+	if len(failures) != 2 || !strings.Contains(failures[0].Case, "/ generate") || !strings.Contains(failures[0].Got, "64 attempts") {
+		t.Fatalf("generation failures must reach bounded resynthesis: %+v", failures)
+	}
+	raw, err := os.ReadFile(f.Spec.FailuresPath(1))
+	if err != nil || !strings.Contains(string(raw), "/ generate") {
+		t.Fatalf("generation failure was not persisted: %s %v", raw, err)
+	}
+}
+
+func TestValidationFailureAlsoFeedsRepairWithCurrentBytes(t *testing.T) {
+	run := &fakeRunner{byName: map[string]model.RunResult{}}
+	f, _ := setup(t, run)
+	installTaskSpec(t, f.Spec, spec.DriftSpec)
+	f.MaxResynth = 1
+	f.MaxInputs = 20
+	var failures []spec.Failure
+	f.Resynth = func(_ context.Context, _ model.Task, failure spec.Failure) (string, error) {
+		failures = append(failures, failure)
+		return "", context.DeadlineExceeded
+	}
+	f.Run(context.Background(), task(), nil)
+	if len(failures) != 1 || !strings.Contains(failures[0].Case, "tiny") || !strings.Contains(failures[0].Case, "/ validate") {
+		t.Fatalf("validation disagreement must invoke resynthesis: %+v", failures)
+	}
+	if !strings.HasPrefix(failures[0].Input, "0 ") {
+		t.Fatalf("current failing bytes must be visible: %+v", failures[0])
+	}
+}
+
+func TestServerSolvedAndTargetExecutionNeverRepairSpec(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		solved bool
+		byName map[string]model.RunResult
+	}{
+		{"server solved", true, map[string]model.RunResult{}},
+		{"target CE", false, map[string]model.RunResult{
+			"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+			"1-1":       {Verdict: model.VerdictCE},
+			"1-2":       {Verdict: model.VerdictError},
+			"1-3":       {Verdict: model.VerdictCE},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := &fakeRunner{byName: tc.byName}
+			f, _ := setup(t, run)
+			f.MaxInputs = 1
+			if tc.solved {
+				f.Gate.AlreadyProven = func(int, string) bool { return true }
+			}
+			calls := 0
+			f.Resynth = func(context.Context, model.Task, spec.Failure) (string, error) {
+				calls++
+				return "", errors.New("must not be called")
+			}
+			f.Run(context.Background(), task(), nil)
+			if calls != 0 {
+				t.Fatalf("non-input outcome triggered %d spec repairs", calls)
+			}
+		})
+	}
+}
+
+func TestSuccessfulGenerationRepairRetriesReplacement(t *testing.T) {
+	run := &fakeRunner{byName: map[string]model.RunResult{
+		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-1":       {Verdict: model.VerdictOK, Stdout: "1"},
+		"1-2":       {Verdict: model.VerdictRE},
+		"1-3":       {Verdict: model.VerdictOK, Stdout: "1"},
+	}}
+	f, st := setup(t, run)
+	installTaskSpec(t, f.Spec, spec.ImpossibleSpec)
+	f.MaxResynth = 1
+	f.MaxInputs = 1
+	repairs := 0
+	f.Resynth = func(context.Context, model.Task, spec.Failure) (string, error) {
+		repairs++
+		return installTaskSpec(t, f.Spec, spec.GoodSpec), nil
+	}
+	f.Run(context.Background(), task(), nil)
+	if repairs != 1 {
+		t.Fatalf("repairs=%d", repairs)
+	}
+	best, ok := st.Best(1, "1-2")
+	if !ok || best.Strategy != "fuzz:boundary_min" {
+		t.Fatalf("replacement generator was not retried into a candidate: %+v ok=%v", best, ok)
+	}
+	if produced, _, _ := f.Status(1).Counts(); produced != 1 {
+		t.Fatalf("replacement produced %d inputs, want 1", produced)
 	}
 }
 

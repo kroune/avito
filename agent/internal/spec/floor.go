@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -22,22 +23,18 @@ const defaultMaxInput = 16 << 20
 
 // floor is the mechanical acceptance test of a spec, in this order:
 //
-//  1. profiles: PROFILES lists every RequiredProfiles name.
-//  2. sample N / accept: every published sample passes validate.
+//  1. profiles: the binary exposes every RequiredProfiles name.
+//  2. sample N / accept: every published sample passes ValidatorIO.
 //  3. sample N / <mutation>: each mutation of a sample is rejected with exit 1
 //     (extra token on a new line, last token dropped, plus sign on the first
-//     integer, blank first line, lone CR). A spec that bypasses speclib's
-//     reader fails here.
-//  4. fuzz-reject: inputs on which the reference crashed during a previous
-//     fuzz run are rejected.
-//  5. profile P seed K, for every profile and seeds 0..FloorSeeds-1: generate
+//     integer, blank first line, lone CR).
+//  4. profile P seed K, for every profile and seeds 0..FloorSeeds-1: generate
 //     finishes within GenerateTimeout, the output is within the size cap,
 //     validate accepts it, the reference solution runs OK within the task's
 //     limits (a timeout on max_size means "scale down"), and at least two of
 //     the seeds produce different bytes.
 //
-// Every validate run must exit 0 or 1 without an uncaught exception; exit 2
-// anywhere is a failure of the spec.
+// Every validate run obeys 0 valid / 1 invalid / 2 spec or harness error.
 func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath string) error {
 	if len(t.Samples) == 0 {
 		return errors.New("task has no samples to validate against")
@@ -53,7 +50,7 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 		return ctx.Err()
 	}
 	if err != nil {
-		return &CaseError{Case: "profiles", Want: "python3 spec.py profiles lists PROFILES", Got: err.Error()}
+		return &CaseError{Case: "profiles", Want: "compiled spec lists the harness-owned profiles", Got: err.Error()}
 	}
 	have := map[string]bool{}
 	for _, p := range profiles {
@@ -61,11 +58,11 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 	}
 	for _, p := range RequiredProfiles {
 		if !have[p] {
-			return &CaseError{Case: "profiles", Want: "PROFILES contains every required profile: " + strings.Join(RequiredProfiles, ", "), Got: "missing " + p + " in " + strings.Join(profiles, ", ")}
+			return &CaseError{Case: "profiles", Want: "profiles contain " + strings.Join(RequiredProfiles, ", "), Got: "missing " + p + " in " + strings.Join(profiles, ", ")}
 		}
 	}
 
-	for i, c := range floorCases(t, st) {
+	for i, c := range floorCases(t) {
 		inPath := filepath.Join(dir, fmt.Sprintf("case%d.in", i))
 		if err := os.WriteFile(inPath, []byte(c.input), 0o644); err != nil {
 			return err
@@ -89,6 +86,13 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 			}
 			if err != nil {
 				return &CaseError{Case: name + " / generate", Want: fmt.Sprintf("generate(%d, %q) writes one input within %s", seed, profile, GenerateTimeout), Got: err.Error()}
+			}
+			again, err := Generate(ctx, specPath, seed, profile)
+			if err != nil {
+				return &CaseError{Case: name + " / determinism", Want: "the same seed/profile regenerates successfully", Got: err.Error()}
+			}
+			if !bytes.Equal(raw, again) {
+				return &CaseError{Case: name + " / determinism", Want: "identical seed/profile produces byte-identical input", Got: "two generation calls returned different bytes", Target: clipInput(raw)}
 			}
 			if len(raw) > maxBytes {
 				return &CaseError{Case: name + " / size", Want: fmt.Sprintf("generated input within %d bytes", maxBytes), Got: fmt.Sprintf("%d bytes", len(raw)), Target: clipInput(raw)}
@@ -114,7 +118,7 @@ func (s *Synth) floor(ctx context.Context, t model.Task, st *state, specPath str
 			case model.VerdictTL:
 				return &CaseError{Case: name + " / reference", Want: fmt.Sprintf("the author's solution finishes within the limits (kill threshold %d ms CPU) on every generated input; scale this profile down", tlmsOf(t)), Got: fmt.Sprintf("reference TL after %d ms CPU on a %d-byte input", res.CPUms, len(raw)), Target: clipInput(raw)}
 			default:
-				return &CaseError{Case: name + " / reference", Want: "the author's solution runs OK on every generated input: a crash means the input breaks a promise of the statement that validate did not check", Got: fmt.Sprintf("reference %s: %s", res.Verdict, tail(res.Stderr)), Target: clipInput(raw)}
+				return &CaseError{Case: name + " / reference", Want: "the author's solution runs OK on every generated input; diagnose statement promises, generation, validation and profile sizing instead of blindly forcing rejection", Got: fmt.Sprintf("reference %s: %s", res.Verdict, tail(res.Stderr)), Target: clipInput(raw)}
 			}
 			seen[sha256.Sum256(raw)] = true
 		}
@@ -133,7 +137,7 @@ type floorCase struct {
 	rule   string
 }
 
-func floorCases(t model.Task, st *state) []floorCase {
+func floorCases(t model.Task) []floorCase {
 	var cases []floorCase
 	for i, sm := range t.Samples {
 		in := withNewline(sm.Input)
@@ -149,19 +153,12 @@ func floorCases(t model.Task, st *state) []floorCase {
 			cases = append(cases, floorCase{fmt.Sprintf("sample %d / drop-last-token", n), d, false, "an input missing its last token is truncated"})
 		}
 		if p, ok := plusFirstInt(in); ok {
-			cases = append(cases, floorCase{fmt.Sprintf("sample %d / plus-sign", n), p, false, "the judge rejects a plus sign on a number; speclib's read_int does too"})
+			cases = append(cases, floorCase{fmt.Sprintf("sample %d / plus-sign", n), p, false, "the judge and ValidatorIO reject a plus sign on a number"})
 		}
-		cases = append(cases, floorCase{fmt.Sprintf("sample %d / blank-first-line", n), "\n" + in, false, "the judge rejects a blank line before the content; speclib's reader does too"})
+		cases = append(cases, floorCase{fmt.Sprintf("sample %d / blank-first-line", n), "\n" + in, false, "the judge and ValidatorIO reject a blank line before the content"})
 		if c, ok := loneCR(in); ok {
-			cases = append(cases, floorCase{fmt.Sprintf("sample %d / lone-cr", n), c, false, "the judge rejects a carriage return that is not followed by a newline; speclib's reader does too"})
+			cases = append(cases, floorCase{fmt.Sprintf("sample %d / lone-cr", n), c, false, "the judge and ValidatorIO reject a carriage return that is not followed by a newline"})
 		}
-	}
-	for i, f := range st.mustReject {
-		if f.Input == "" {
-			continue
-		}
-		cases = append(cases, floorCase{fmt.Sprintf("fuzz-reject %d (%s seed %d)", i+1, f.Profile, f.Seed), f.Input, false,
-			"the author's solution failed on this input of the previous spec (" + f.Got + "), so it breaks a promise of the statement and validate must reject it"})
 	}
 	return cases
 }
@@ -169,7 +166,7 @@ func floorCases(t model.Task, st *state) []floorCase {
 // expectVerdict runs validate on one case and turns a disagreement into a
 // CaseError.
 func expectVerdict(ctx context.Context, specPath, inPath, name, rule string, wantOK bool, input string) error {
-	o, err := execute(ctx, specPath, ValidateTimeout, "validate", inPath)
+	o, err := execute(ctx, specPath, ValidateTimeout, maxDiagnosticBytes, "validate", inPath)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -183,8 +180,6 @@ func expectVerdict(ctx context.Context, specPath, inPath, name, rule string, wan
 	switch {
 	case o.code != 0 && o.code != 1:
 		return &CaseError{Case: name, Want: rule + "; exit 2 is reserved for the spec's own bugs", Got: got, Target: clipInput([]byte(input))}
-	case o.crashed:
-		return &CaseError{Case: name, Want: rule + ", by returning (False, reason), not by dying of an uncaught exception", Got: "uncaught exception: " + o.reason, Target: clipInput([]byte(input))}
 	case (o.code == 0) != wantOK:
 		return &CaseError{Case: name, Want: rule, Got: got, Target: clipInput([]byte(input))}
 	}

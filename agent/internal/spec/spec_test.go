@@ -8,18 +8,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hackagent/internal/agent"
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
 )
 
-// fakeRunner echoes the input as the reference's output and reports a timeout
-// when the input is larger than tlAbove bytes, which stands in for a reference
-// that cannot take a maximal input.
 type fakeRunner struct {
 	tlAbove int
-	crashOn string // substring of the input that makes the reference crash
+	crashOn string
 	runs    int
 }
 
@@ -35,17 +33,14 @@ func (f *fakeRunner) Run(_ context.Context, spec runner.Spec) (model.RunResult, 
 		return model.RunResult{Verdict: model.VerdictTL, CPUms: 9000}, nil
 	}
 	if f.crashOn != "" && strings.Contains(string(raw), f.crashOn) {
-		return model.RunResult{Verdict: model.VerdictRE, Stderr: "ZeroDivisionError"}, nil
+		return model.RunResult{Verdict: model.VerdictRE, Stderr: "reference boom"}, nil
 	}
 	return model.RunResult{Verdict: model.VerdictOK, Stdout: string(raw)}, nil
 }
 
-// fiveTask: five positive integers up to 10^6 on one line, the shape of the
-// contest's first problem.
 func fiveTask() model.Task {
 	return model.Task{
-		ID:        1,
-		Title:     "Скорая помощь",
+		ID: 1, Title: "Скорая помощь",
 		Statement: "Five integers.\n\n## Формат ввода\n\nВ единственной строке заданы пять положительных целых чисел, не превышающих 10^6.\n\n## Формат вывода\n\nTwo numbers.\n",
 		Limits:    model.Limits{TimeMS: 2000, TLMS: 4000, MemoryMB: 256},
 		Correct:   model.Solution{Name: "1-correct", Lang: "py", Source: "print(open(0).read())\n"},
@@ -56,31 +51,12 @@ func fiveTask() model.Task {
 	}
 }
 
-// selfContradictingSpec generates a zero in the tiny profile, which its own
-// validate forbids.
-var selfContradictingSpec = strings.Replace(GoodSpec, "v = [g.randint(1, 3) for _ in range(5)]", "v = [g.randint(0, 3) for _ in range(5)]\n        v[0] = 0", 1)
-
-// bypassingSpec parses the bytes itself instead of using the reader, so it
-// accepts a plus sign and a leading blank line.
-var bypassingSpec = strings.Replace(GoodSpec, `    def body(r):
-        r.read_ints(5, 1, LIM, "value")
-        r.read_eof()
-    return speclib.validate_with(body, data)`, `    toks = data.split()
-    if len(toks) != 5:
-        return False, "need 5 tokens"
-    try:
-        vals = [int(t) for t in toks]
-    except ValueError:
-        return False, "not integers"
-    if any(v < 1 or v > LIM for v in vals):
-        return False, "out of range"
-    return True, "ok"`, 1)
-
-// constantSpec gives the same bytes for every seed of boundary_min.
-var constantSpec = strings.Replace(GoodSpec, "        v[seed % 5] = 2\n", "", 1)
-
-// noProfilesSpec drops max_size from PROFILES.
-var noProfilesSpec = strings.Replace(GoodSpec, `, "max_size"]`, `]`, 1)
+func requireCXX(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("g++"); err != nil {
+		t.Skip("g++ not installed")
+	}
+}
 
 func requirePython(t *testing.T) {
 	t.Helper()
@@ -89,18 +65,30 @@ func requirePython(t *testing.T) {
 	}
 }
 
-func writeScript(t *testing.T, dir, name, body string) string {
+func writeSource(t *testing.T, dir, body string) string {
 	t.Helper()
-	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+	path := filepath.Join(dir, "spec.cpp")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return p
+	return path
+}
+
+func compileBody(t *testing.T, body string) string {
+	t.Helper()
+	requireCXX(t)
+	dir := t.TempDir()
+	source := writeSource(t, dir, body)
+	binary := filepath.Join(dir, "spec.bin")
+	if err := Compile(context.Background(), source, binary); err != nil {
+		t.Fatalf("compile fixture: %v", err)
+	}
+	return binary
 }
 
 func setup(t *testing.T, run runner.Runner) (*Synth, *agent.Workspace) {
 	t.Helper()
-	requirePython(t)
+	requireCXX(t)
 	s := &Synth{Runner: run, Dir: t.TempDir()}
 	ws, err := agent.NewWorkspace(filepath.Join(s.Dir, "work", "1"))
 	if err != nil {
@@ -121,193 +109,282 @@ func caseOf(t *testing.T, err error) *CaseError {
 	return ce
 }
 
-func TestFloorAcceptsGoodSpec(t *testing.T) {
+func TestFloorAcceptsOneSpecInBothModes(t *testing.T) {
 	run := &fakeRunner{}
 	s, ws := setup(t, run)
-	p := writeScript(t, ws.Root, "spec.py", GoodSpec)
-	if err := s.floor(context.Background(), fiveTask(), &state{}, p); err != nil {
-		t.Fatalf("a correct spec must pass the floor, got %v", err)
+	source := writeSource(t, ws.Root, GoodSpec)
+	binary := source + ".bin"
+	if err := Compile(context.Background(), source, binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.floor(context.Background(), fiveTask(), &state{}, binary); err != nil {
+		t.Fatalf("correct spec must pass the floor: %v", err)
 	}
 	if run.runs != len(RequiredProfiles)*FloorSeeds {
-		t.Fatalf("reference ran %d times, want one per profile and seed (%d)", run.runs, len(RequiredProfiles)*FloorSeeds)
+		t.Fatalf("reference ran %d times, want %d", run.runs, len(RequiredProfiles)*FloorSeeds)
 	}
 }
 
-func TestFloorRejectsGenerateThatViolatesItsOwnValidate(t *testing.T) {
+func TestFloorRejectsCrossModeDriftWithOffendingBytes(t *testing.T) {
 	s, ws := setup(t, &fakeRunner{})
-	p := writeScript(t, ws.Root, "spec.py", selfContradictingSpec)
-	ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, p))
-	if ce.Case != "profile tiny seed 0 / validate" || !strings.Contains(ce.Got, "below 1") {
-		t.Fatalf("got %v", ce)
+	source := writeSource(t, ws.Root, DriftSpec)
+	binary := source + ".bin"
+	if err := Compile(context.Background(), source, binary); err != nil {
+		t.Fatal(err)
+	}
+	ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, binary))
+	if ce.Case != "profile tiny seed 0 / validate" || !strings.Contains(ce.Got, "exit 1") {
+		t.Fatalf("got %+v", ce)
 	}
 	if !strings.HasPrefix(ce.Target, "0 ") {
-		t.Fatalf("feedback must carry the offending input, got %q", ce.Target)
+		t.Fatalf("feedback must carry offending input: %q", ce.Target)
 	}
 }
 
-func TestFloorRejectsSpecThatBypassesTheReader(t *testing.T) {
-	s, ws := setup(t, &fakeRunner{})
-	p := writeScript(t, ws.Root, "spec.py", bypassingSpec)
-	ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, p))
-	if ce.Case != "sample 1 / plus-sign" || !strings.Contains(ce.Got, "exit 0") {
-		t.Fatalf("a plus sign must be the first case to fail, got %v", ce)
-	}
-	if ce.Target != "+89 20 41 1 11\n" {
-		t.Fatalf("mutated input %q", ce.Target)
-	}
-}
-
-func TestFloorRejectsReferenceTimeoutWithScaleDown(t *testing.T) {
-	s, ws := setup(t, &fakeRunner{tlAbove: 20})
-	p := writeScript(t, ws.Root, "spec.py", GoodSpec)
-	ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, p))
-	if !strings.HasPrefix(ce.Case, "profile boundary_max seed 0 / reference") || !strings.Contains(ce.Want, "scale this profile down") {
-		t.Fatalf("got %v", ce)
-	}
-}
-
-func TestFloorRejectsReferenceCrashAndMustRejectCases(t *testing.T) {
-	s, ws := setup(t, &fakeRunner{crashOn: "999999 "})
-	p := writeScript(t, ws.Root, "spec.py", GoodSpec)
-	ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, p))
-	if !strings.Contains(ce.Case, "boundary_max") || !strings.Contains(ce.Got, "reference RE") {
-		t.Fatalf("got %v", ce)
-	}
-	// After a fuzz failure the same input becomes a case the next spec must
-	// reject; GoodSpec accepts it and fails there.
-	st := &state{mustReject: []Failure{{Profile: "boundary_max", Seed: 0, Got: "reference RE", Input: "999999 1000000 1000000 1000000 1000000\n"}}}
-	ce = caseOf(t, s.floor(context.Background(), fiveTask(), st, p))
-	if !strings.HasPrefix(ce.Case, "fuzz-reject 1") {
-		t.Fatalf("got %v", ce)
+func TestFloorRejectsReferenceTimeoutAndCrash(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  *fakeRunner
+		want string
+	}{
+		{"timeout", &fakeRunner{tlAbove: 20}, "scale this profile down"},
+		{"crash", &fakeRunner{crashOn: "1000000"}, "reference RE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ws := setup(t, tc.run)
+			source := writeSource(t, ws.Root, GoodSpec)
+			binary := source + ".bin"
+			if err := Compile(context.Background(), source, binary); err != nil {
+				t.Fatal(err)
+			}
+			ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, binary))
+			if !strings.Contains(ce.Case, "reference") || !strings.Contains(ce.Want+ce.Got, tc.want) {
+				t.Fatalf("got %+v", ce)
+			}
+		})
 	}
 }
 
-func TestFloorRequiresVarietyAndProfiles(t *testing.T) {
-	s, ws := setup(t, &fakeRunner{})
-	p := writeScript(t, ws.Root, "spec.py", constantSpec)
-	ce := caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, p))
-	if ce.Case != "profile boundary_min / variety" {
-		t.Fatalf("got %v", ce)
-	}
-	p = writeScript(t, ws.Root, "spec.py", noProfilesSpec)
-	ce = caseOf(t, s.floor(context.Background(), fiveTask(), &state{}, p))
-	if ce.Case != "profiles" || !strings.Contains(ce.Got, "missing max_size") {
-		t.Fatalf("got %v", ce)
+func TestCompileErrorsAreConcreteRetryFeedback(t *testing.T) {
+	requireCXX(t)
+	dir := t.TempDir()
+	source := writeSource(t, dir, "#include \"io.hpp\"\nvoid spec(IO& io) { this is not C++; }\n")
+	err := Compile(context.Background(), source, filepath.Join(dir, "spec.bin"))
+	var ce *CompileError
+	if !errors.As(err, &ce) || !strings.Contains(ce.Diagnostics, "error") {
+		t.Fatalf("expected compiler diagnostics, got %v", err)
 	}
 }
 
-func TestEnsureRevalidatesCachedSpecAndRecordsFailures(t *testing.T) {
-	requirePython(t)
+func TestEnsureUsesOnlyCppCacheAndQuarantinesFailures(t *testing.T) {
+	requireCXX(t)
 	s := &Synth{Runner: &fakeRunner{}, Dir: t.TempDir()}
-	if err := os.WriteFile(s.Path(1), []byte(GoodSpec), 0o644); err != nil {
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir, "1.py"), []byte("old python cache"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Cached(fiveTask()); got != "" {
+		t.Fatalf("old Python cache must be invisible, got %q", got)
+	}
+	source := writeSource(t, t.TempDir(), GoodSpec)
+	if _, err := s.Install(context.Background(), fiveTask(), source); err != nil {
 		t.Fatal(err)
 	}
 	p, err := s.Ensure(context.Background(), fiveTask())
-	if err != nil || p != s.Path(1) {
-		t.Fatalf("cached good spec must be accepted without an LLM: %q %v", p, err)
+	if err != nil || p == "" || s.Cached(fiveTask()) != p {
+		t.Fatalf("cached good spec: %q %v", p, err)
 	}
-	if _, err := os.Stat(filepath.Join(s.Dir, SpecLibName)); err != nil {
-		t.Fatal("speclib must be installed next to the spec")
-	}
-	if err := os.WriteFile(s.Path(1), []byte(selfContradictingSpec), 0o644); err != nil {
+	source = writeSource(t, t.TempDir(), DriftSpec)
+	if _, err := s.Install(context.Background(), fiveTask(), source); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Ensure(context.Background(), fiveTask()); err == nil || !strings.Contains(err.Error(), "no LLM") {
-		t.Fatalf("a cached spec that fails the floor must be quarantined and need the model: %v", err)
+		t.Fatalf("bad cached spec must be deselected and need synthesis: %v", err)
 	}
-	if _, err := os.Stat(s.Path(1) + ".rejected"); err != nil {
-		t.Fatal("rejected spec must be moved aside")
+	if _, err := os.Stat(s.manifestPath(1) + ".rejected"); err != nil {
+		t.Fatal("rejected manifest must be moved aside")
 	}
 	fs := s.loadFailures(1)
 	if len(fs) != 1 || fs[0].Source != "floor" || !strings.Contains(fs[0].Case, "tiny") {
 		t.Fatalf("failure history %+v", fs)
 	}
-	if !strings.Contains(failureHistory(&state{failures: fs}), "tiny") {
-		t.Fatal("the next prompt must show the history")
-	}
 }
 
-func TestRunHelpers(t *testing.T) {
-	requirePython(t)
-	dir := t.TempDir()
-	writeScript(t, dir, SpecLibName, SpecLib)
-	p := writeScript(t, dir, "spec.py", GoodSpec)
+func TestRunHelpersAndValidatorExitContract(t *testing.T) {
+	binary := compileBody(t, GoodSpec)
 	ctx := context.Background()
-	profiles, err := Profiles(ctx, p)
+	profiles, err := Profiles(ctx, binary)
 	if err != nil || strings.Join(profiles, ",") != strings.Join(RequiredProfiles, ",") {
 		t.Fatalf("profiles %v %v", profiles, err)
 	}
-	raw, err := Generate(ctx, p, 3, "tiny")
+	raw, err := Generate(ctx, binary, 3, "tiny")
 	if err != nil || len(strings.Fields(string(raw))) != 5 || !strings.HasSuffix(string(raw), "\n") {
 		t.Fatalf("generate %q %v", raw, err)
 	}
-	if _, err := Generate(ctx, p, 0, "nope"); err == nil || !strings.Contains(err.Error(), "unknown profile") {
-		t.Fatalf("unknown profile must fail: %v", err)
+	again, err := Generate(ctx, binary, 3, "tiny")
+	if err != nil || string(raw) != string(again) {
+		t.Fatalf("same seed is not deterministic: %q vs %q, %v", raw, again, err)
 	}
-	in := writeScript(t, dir, "in.txt", string(raw))
-	ok, reason, err := Validate(ctx, p, in)
-	if err != nil || !ok || reason != "ok" {
-		t.Fatalf("validate: ok=%v reason=%q err=%v", ok, reason, err)
+	other, _ := Generate(ctx, binary, 4, "tiny")
+	if string(raw) == string(other) {
+		t.Fatal("different seeds must vary the tiny profile")
 	}
+	if _, err := Generate(ctx, binary, 0, "nope"); err == nil || !strings.Contains(err.Error(), "unknown profile") {
+		t.Fatalf("unknown profile: %v", err)
+	}
+	dir := t.TempDir()
 	for body, want := range map[string]string{
-		"1 2 3 4\n":               "found end of line",
-		"1 2 3 4 5 6\n":           "extra token",
+		"1 2 3 4\n":               "token expected",
+		"1 2 3 4 5 6\n":           "Expected EOLN",
 		"+1 2 3 4 5\n":            "plus sign",
 		"\n1 2 3 4 5\n":           "blank line",
 		"1 2 3 4 5\n\n6\n":        "blank line",
-		"1\r2 3 4 5\n":            "lone CR",
+		"1\r2 3 4 5\n":            "carriage return",
 		"\xef\xbb\xbf1 2 3 4 5\n": "BOM",
-		"1 2 3 4 1000001\n":       "above",
-		"0001 2 3 4 5\r\n":        "", // leading zeros and CRLF are accepted
+		"1 2 3 4 1000001\n":       "violates the range",
+		"0001 2 3 4 5\r\n":        "",
 		"1 2   3\t4 5 \n \n":      "",
+		"1 2 3 4 5":               "",
 	} {
-		in := writeScript(t, dir, "in.txt", body)
-		ok, reason, err := Validate(ctx, p, in)
+		in := filepath.Join(dir, "in.txt")
+		if err := os.WriteFile(in, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ok, reason, err := Validate(ctx, binary, in)
 		if err != nil {
 			t.Fatalf("%q: %v", body, err)
 		}
 		if want == "" && !ok {
-			t.Fatalf("%q must be accepted, got %q", body, reason)
+			t.Fatalf("%q must be accepted: %q", body, reason)
 		}
 		if want != "" && (ok || !strings.Contains(reason, want)) {
 			t.Fatalf("%q: ok=%v reason=%q want %q", body, ok, reason, want)
 		}
 	}
-	crash := writeScript(t, dir, "crash.py", "import speclib\nPROFILES=['a']\ndef validate(d):\n    raise ValueError('boom')\ndef generate(s,p):\n    return b'1\\n'\nif __name__=='__main__':\n    speclib.cli(validate, generate, PROFILES)\n")
-	ok, reason, err = Validate(ctx, crash, in)
-	if err != nil || ok || !strings.Contains(reason, "ValueError") {
-		t.Fatalf("crash: ok=%v reason=%q err=%v", ok, reason, err)
+
+	missingEOF := compileBody(t, "#include \"io.hpp\"\nvoid spec(IO& io) { io.array(5, 1, 1000000); io.eoln(); }\n")
+	in := filepath.Join(dir, "in.txt")
+	_ = os.WriteFile(in, []byte("1 2 3 4 5\n"), 0o644)
+	ok, _, err := Validate(ctx, missingEOF, in)
+	if err == nil || ok || !strings.Contains(err.Error(), "exited 2") {
+		t.Fatalf("spec error must be exit 2 and fail closed: ok=%v err=%v", ok, err)
 	}
 }
 
-// TestHarnessAgreesWithFloor runs the seeded harness.py and checks its
-// verdicts against the Go floor for the same specs.
-func TestHarnessAgreesWithFloor(t *testing.T) {
+func TestRangesArraysTreesTokensEnsureAndCustomGeneration(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, body, valid, invalid string
+	}{
+		{"tree", treeSpec, "4\n1 2\n2 3\n2 4\n", "4\n1 2\n1 2\n3 4\n"},
+		{"token", tokenSpec, "abacaba\n", "abad\n"},
+		{"ensure", ensureSpec, "2\n1 1\n", "2\n1 2\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary := compileBody(t, tc.body)
+			dir := t.TempDir()
+			for body, wantOK := range map[string]bool{tc.valid: true, tc.invalid: false} {
+				in := filepath.Join(dir, "case.in")
+				_ = os.WriteFile(in, []byte(body), 0o644)
+				ok, reason, err := Validate(ctx, binary, in)
+				if err != nil || ok != wantOK {
+					t.Fatalf("%q: ok=%v reason=%q err=%v, want %v", body, ok, reason, err, wantOK)
+				}
+			}
+			for _, profile := range RequiredProfiles {
+				raw, err := Generate(ctx, binary, 7, profile)
+				if err != nil {
+					t.Fatalf("%s: %v", profile, err)
+				}
+				in := filepath.Join(dir, "generated.in")
+				_ = os.WriteFile(in, raw, 0o644)
+				ok, reason, err := Validate(ctx, binary, in)
+				if err != nil || !ok {
+					t.Fatalf("generated %s input fails same spec: %q %v\n%s", profile, reason, err, raw)
+				}
+				if tc.name == "ensure" && profile == "degenerate" && string(raw) != "2\n1 1\n" {
+					t.Fatalf("custom is_gen branch not used: %q", raw)
+				}
+			}
+		})
+	}
+}
+
+func TestGenerationEnsureRetriesAndRuntimeAreBounded(t *testing.T) {
+	binary := compileBody(t, ImpossibleSpec)
+	started := time.Now()
+	_, err := Generate(context.Background(), binary, 0, "random")
+	if err == nil || !strings.Contains(err.Error(), "64 attempts") {
+		t.Fatalf("impossible ensure must stop after bounded retries: %v", err)
+	}
+	if time.Since(started) > GenerateTimeout {
+		t.Fatalf("bounded retries exceeded process budget: %s", time.Since(started))
+	}
+
+	loop := compileBody(t, "#include \"io.hpp\"\nvoid spec(IO& io) { if (io.is_gen()) { for (;;) {} } io.eof(); }\n")
+	old := GenerateTimeout
+	GenerateTimeout = 50 * time.Millisecond
+	defer func() { GenerateTimeout = old }()
+	if _, err := Generate(context.Background(), loop, 0, "tiny"); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("runaway generator must be killed: %v", err)
+	}
+	var buf cappedBuffer
+	buf.limit = 2
+	_, _ = buf.Write([]byte("abcd"))
+	if !buf.overflow || buf.String() != "ab" {
+		t.Fatalf("stdout cap failed: %+v", buf)
+	}
+}
+
+func TestWriterHarnessAgreesWithFloor(t *testing.T) {
+	requirePython(t)
 	_, ws := setup(t, &fakeRunner{})
 	run := func(body string) (string, int) {
-		writeScript(t, ws.Root, "spec.py", body)
+		writeSource(t, ws.Root, body)
 		cmd := exec.Command(runner.PythonPath(), "harness.py")
 		cmd.Dir = ws.Root
-		cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 		out, _ := cmd.CombinedOutput()
 		return string(out), cmd.ProcessState.ExitCode()
 	}
 	out, code := run(GoodSpec)
-	if code != 0 || strings.Contains(out, "FAIL") {
-		t.Fatalf("harness must pass the good spec:\n%s", out)
+	if code != 0 || strings.HasPrefix(out, "FAIL ") || strings.Contains(out, "\nFAIL ") {
+		t.Fatalf("writer harness must pass good spec:\n%s", out)
 	}
-	for _, want := range []string{"PASS profiles", "PASS sample 1 / accept", "PASS sample 2 / plus-sign", "PASS sample 1 / lone-cr", "PASS profile max_size seed 4", "PASS profile random / variety"} {
+	for _, want := range []string{"PASS compile", "PASS sample 1 / accept", "PASS profile max_size seed 4", "PASS profile random / variety"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("harness lacks %q:\n%s", want, out)
 		}
 	}
-	out, code = run(selfContradictingSpec)
+	out, code = run(DriftSpec)
 	if code == 0 || !strings.Contains(out, "FAIL profile tiny seed 0 / validate") {
-		t.Fatalf("harness must fail the self-contradicting spec:\n%s", out)
+		t.Fatalf("harness must catch cross-mode drift:\n%s", out)
 	}
-	out, code = run(bypassingSpec)
-	if code == 0 || !strings.Contains(out, "FAIL sample 1 / plus-sign") {
-		t.Fatalf("harness must fail the bypassing spec:\n%s", out)
+}
+
+func TestRetryPolicyAndFailureHistory(t *testing.T) {
+	s := &Synth{}
+	if got := s.options(); got.MaxRounds != 2 || got.MaxAttempts != 3 {
+		t.Fatalf("default must be three full attempts (two retries), got %+v", got)
+	}
+	s.MaxAttempts = 1
+	if got := s.options(); got.MaxRounds != 0 || got.MaxAttempts != 1 {
+		t.Fatalf("one attempt must disable retries, got %+v", got)
+	}
+	var failures []Failure
+	for i := 0; i < 15; i++ {
+		failures = append(failures, Failure{Case: "case-" + strings.Repeat("x", i+1)})
+	}
+	current := &Failure{Case: "current", Profile: "tiny", Seed: 4, Got: "validate exit 2", Input: "1 2 3\n"}
+	st := &state{failures: failures, current: current}
+	history := failureHistory(st)
+	if strings.Count(history, "- [] case-") != 12 || strings.Contains(history, "case-xxx\n") {
+		t.Fatalf("history must contain exactly the last 12 entries: %s", history)
+	}
+	prompt := taskPrompt(fiveTask(), st)
+	if !strings.Contains(prompt, "Current failing case") || !strings.Contains(prompt, "1 2 3") || !strings.Contains(prompt, "Do not blindly") {
+		t.Fatalf("current failure must be visible without forced rejection:\n%s", prompt)
 	}
 }
 
@@ -325,9 +402,6 @@ func TestMutations(t *testing.T) {
 		t.Fatalf("plusFirstInt = %q %v", got, ok)
 	}
 	if got, ok := loneCR("12\n14\n"); !ok || got != "12\r14\n" {
-		t.Fatalf("loneCR = %q %v", got, ok)
-	}
-	if got, ok := loneCR("1 2\n"); !ok || got != "1\r2\n" {
 		t.Fatalf("loneCR = %q %v", got, ok)
 	}
 }

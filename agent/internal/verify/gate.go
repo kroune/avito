@@ -4,7 +4,7 @@
 // The gate deliberately proves three separate things and never confuses them:
 // the reference solution accepts the input, the target solution fails on it, and
 // the failure class is one the judge will count. Validity against the statement
-// is delegated to the task's spec or validator; validity against the judge's
+// is delegated to the task's mandatory C++ spec; validity against the judge's
 // byte rules is checked here, by rejection rather than by rewriting, so that
 // the proof is always about the bytes that will be submitted.
 package verify
@@ -37,20 +37,17 @@ type Gate struct {
 	// threshold for a timeout to count as proven. 1.0 means "just over the line",
 	// which is a coin flip on unknown hardware; 1.5 is a reasonable default.
 	MinMargin float64
-	// MaxInputBytes caps candidate size when the statement states a limit.
-	MaxInputBytes int
-
 	// CheckerFor returns the path of a validated checker for the task, or "" when
 	// none exists. When it returns a path, multi-answer tasks use it instead of
 	// refusing output differences.
 	CheckerFor func(t model.Task) string
 
-	// ValidatorFor returns the path of a validated input validator for the task,
-	// or "" when none exists. Validate runs it: ok is false with a reason when
-	// the input breaks a constraint of the statement; err means the validator
-	// itself failed, which is noted but does not reject the candidate.
+	// ValidatorFor returns the task's mandatory compiled C++ spec. Validate is
+	// normally spec.Validate. A missing spec or an execution error fails closed:
+	// neither standalone Python validators nor unchecked reference runs are a
+	// production fallback.
 	ValidatorFor func(t model.Task) string
-	Validate     func(ctx context.Context, validatorPath, inputPath string) (ok bool, reason string, err error)
+	Validate     func(ctx context.Context, specPath, inputPath string) (ok bool, reason string, err error)
 
 	// OnCheckerFailure is called when a checker rejects the reference's own
 	// output on an input, which proves the checker wrong rather than the
@@ -70,17 +67,37 @@ func (g *Gate) CheckerSuspect(taskID int) (string, bool) {
 	return v.(string), true
 }
 
+// RejectionKind identifies why a gate stopped. Callers must not infer spec
+// failure from an empty reference verdict: server-solved pairs and target
+// execution failures are deliberately unrelated to input-spec repair.
+type RejectionKind string
+
+const (
+	RejectNone               RejectionKind = ""
+	RejectAlreadyProven      RejectionKind = "already_proven"
+	RejectInputSize          RejectionKind = "input_size"
+	RejectInputBytes         RejectionKind = "input_bytes"
+	RejectSpecUnavailable    RejectionKind = "spec_unavailable"
+	RejectSpecExecution      RejectionKind = "spec_execution"
+	RejectValidation         RejectionKind = "validation"
+	RejectReferenceExecution RejectionKind = "reference_execution"
+	RejectReferenceFailure   RejectionKind = "reference_failure"
+	RejectTargetExecution    RejectionKind = "target_execution"
+	RejectTarget             RejectionKind = "target"
+)
+
 // Result of one gate check.
 type Result struct {
 	Candidate model.Candidate
 	Accepted  bool
 	Reason    string
+	Kind      RejectionKind
 }
 
 // Check validates one input file against one target solution.
 func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, inputPath, strategy, workDir string) (Result, error) {
 	if g.AlreadyProven != nil && g.AlreadyProven(t.ID, target.Name) {
-		return Result{Reason: "pair already proven"}, nil
+		return Result{Reason: "pair already proven", Kind: RejectAlreadyProven}, nil
 	}
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
@@ -89,15 +106,15 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 	if err != nil {
 		return Result{}, err
 	}
-	if g.MaxInputBytes > 0 && len(raw) > g.MaxInputBytes {
-		return Result{Reason: fmt.Sprintf("input is %d bytes, statement limit is %d", len(raw), g.MaxInputBytes)}, nil
+	if t.Limits.MaxInputB > 0 && len(raw) > t.Limits.MaxInputB {
+		return Result{Reason: fmt.Sprintf("input is %d bytes, statement limit is %d", len(raw), t.Limits.MaxInputB), Kind: RejectInputSize}, nil
 	}
 	if len(raw) == 0 {
-		return Result{Reason: "empty input"}, nil
+		return Result{Reason: "empty input", Kind: RejectInputBytes}, nil
 	}
 	norm, changed, berr := Normalize(raw)
 	if berr != nil {
-		return Result{Reason: "input violates the judge's byte rules: " + berr.Error()}, nil
+		return Result{Reason: "input violates the judge's byte rules: " + berr.Error(), Kind: RejectInputBytes}, nil
 	}
 	canonical := string(norm)
 	canonPath := filepath.Join(workDir, "candidate.in")
@@ -119,22 +136,35 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		},
 	}
 
-	// Validity is checked before anything runs: an input the statement forbids
-	// is not a countertest whatever the solutions do with it.
-	if g.ValidatorFor != nil && g.Validate != nil {
-		if vp := g.ValidatorFor(t); vp != "" {
-			ok, reason, verr := g.Validate(ctx, vp, canonPath)
-			switch {
-			case verr != nil:
-				res.Candidate.Evidence.InputValid = "error: " + verr.Error()
-			case !ok:
-				res.Candidate.Evidence.InputValid = "rejected"
-				res.Reason = "input violates the statement: " + reason
-				return res, nil
-			default:
-				res.Candidate.Evidence.InputValid = "ok"
-			}
-		}
+	// Validity is mandatory and checked before anything runs. Exit 2, a
+	// timeout, or a missing artifact is not a verdict and can never be bypassed.
+	if g.ValidatorFor == nil || g.Validate == nil {
+		res.Candidate.Evidence.InputValid = "error: mandatory C++ task spec is not configured"
+		res.Reason = "mandatory C++ task spec is not configured"
+		res.Kind = RejectSpecUnavailable
+		return res, nil
+	}
+	specPath := g.ValidatorFor(t)
+	if specPath == "" {
+		res.Candidate.Evidence.InputValid = "error: no working C++ task spec"
+		res.Reason = "no working C++ task spec for task"
+		res.Kind = RejectSpecUnavailable
+		return res, nil
+	}
+	ok, reason, verr := g.Validate(ctx, specPath, canonPath)
+	switch {
+	case verr != nil:
+		res.Candidate.Evidence.InputValid = "error: " + verr.Error()
+		res.Reason = "spec execution failed closed: " + verr.Error()
+		res.Kind = RejectSpecExecution
+		return res, nil
+	case !ok:
+		res.Candidate.Evidence.InputValid = "rejected"
+		res.Reason = "input violates the statement: " + reason
+		res.Kind = RejectValidation
+		return res, nil
+	default:
+		res.Candidate.Evidence.InputValid = "ok"
 	}
 
 	ref, err := g.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: canonPath, Limits: t.Limits})
@@ -150,16 +180,19 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 	case model.VerdictOK:
 	case model.VerdictCE, model.VerdictError:
 		res.Reason = "harness could not run the reference: " + string(ref.Verdict)
+		res.Kind = RejectReferenceExecution
 		return res, nil
 	default:
 		// The evidence stays on the result: a caller that drives a spec's
 		// generator needs to know that the reference, not the target, failed.
 		res.Reason = "reference solution did not accept the input: " + string(ref.Verdict) + shortTail(ref.Stderr)
+		res.Kind = RejectReferenceFailure
 		return res, nil
 	}
 
 	if g.AlreadyProven != nil && g.AlreadyProven(t.ID, target.Name) {
 		res.Reason = "pair already proven while the reference was running"
+		res.Kind = RejectAlreadyProven
 		return res, nil
 	}
 	targetRes, err := g.Runner.Run(ctx, runner.Spec{Sol: target, Input: canonPath, Limits: t.Limits})
@@ -178,10 +211,13 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 	if tlms > 0 {
 		res.Candidate.Evidence.Margin = float64(targetRes.CPUms) / float64(tlms)
 	}
+	res.Kind = RejectTarget
 
 	switch targetRes.Verdict {
 	case model.VerdictCE, model.VerdictError:
-		return Result{Reason: "target did not execute: " + string(targetRes.Verdict)}, nil
+		res.Reason = "target did not execute: " + string(targetRes.Verdict)
+		res.Kind = RejectTargetExecution
+		return res, nil
 
 	case model.VerdictTL:
 		// The required margin is calibrated per language against the judge's
@@ -259,6 +295,7 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 				return res, nil
 			}
 			res.Accepted = true
+			res.Kind = RejectNone
 			res.Candidate.Evidence.TargetVerdict = model.VerdictWA
 			res.Candidate.Score = 75
 			res.Candidate.Notes = "checker rejected target output: " + reason
@@ -268,6 +305,9 @@ func (g *Gate) Check(ctx context.Context, t model.Task, target model.Solution, i
 		res.Candidate.Evidence.TargetVerdict = model.VerdictWA
 		res.Candidate.Score = 80
 		res.Candidate.Notes = diffNote(ref.Stdout, targetRes.Stdout)
+	}
+	if res.Accepted {
+		res.Kind = RejectNone
 	}
 	return res, nil
 }
@@ -279,8 +319,10 @@ func (g *Gate) isMultiAnswer(t model.Task) bool {
 // Normalize applies the judge's byte rules to a candidate. It rejects, naming
 // the rule, every shape the judge was measured to reject: a UTF-8 BOM, a NUL
 // byte, any non-ASCII byte, a lone carriage return, a blank line before the
-// end of the content, a plus sign on a number, a run of blanks of more than
-// MaxBlankRun bytes on one line. It changes bytes only in the two ways the
+// end of the content, and a run of blanks of more than MaxBlankRun bytes on
+// one line. Numeric plus signs are rejected by ValidatorIO's integer grammar,
+// not here, because a task may legitimately declare a string token such as
+// "+". It changes bytes only in the two ways the
 // judge demonstrably does not care about: CRLF becomes LF and whitespace-only
 // lines after the last content line are dropped. A missing final newline is
 // left missing, because the judge accepts it and one extra byte can push a
@@ -329,11 +371,6 @@ func Normalize(raw []byte) ([]byte, bool, error) {
 		}
 		if run := longestBlankRun(ln); run > MaxBlankRun {
 			return nil, false, fmt.Errorf("line %d holds a run of %d blanks; the judge rejects a megabyte of padding", i+1, run)
-		}
-		for _, tok := range strings.Fields(ln) {
-			if tok[0] == '+' {
-				return nil, false, fmt.Errorf("plus sign on token %q on line %d", clip(tok), i+1)
-			}
 		}
 	}
 	out := strings.Join(lines, "\n")

@@ -17,8 +17,7 @@ TL 2 s, task 3 0.5 s, others 4 s).
 | flag | default | what it does | measured impact |
 |---|---|---|---|
 | (none, plain) | — | triage → strategy sessions → gate | **45/50**, 4.54M in / 421k out, 15 min. Misses 2-5, 3-2, 3-3, 3-4, 6-5. Median proof 24k input tokens, mean 41k; a miss costs ~660k. |
-| `-validators` | **true** | one synthesised input validator per task (`internal/validator`), run in the gate before anything else; its reason goes back to the agent as feedback | Demoted **4 of 48** stored proofs (8%): 8-2 isolated vertex, 3-1 digits in names, 3-3 generator debug dump used as input, 6-1 33 numbers instead of 31. Rerun with it on re-proved 8-2, 3-1, 6-1 with valid inputs. Against the team's 92 open-stage submissions: rejects all 19 "Некорректный тест", accepts all 52 successful hacks, stricter than the judge in 3 cases (leading spaces). Cost ~55k input tokens per task once, all 10 on attempt 1 (after the tool-markup fix). |
-| `-arbiter` / `-arbiter-validators` | **true** / false | LLM reviewer with a shell after the mechanical floor of checker / validator synthesis (`internal/arbiter`) | Checkers, mutation study (5 planted bugs × 2 reviews): floor caught 0/10, arbiter **6/10**, 0 false rejections on 4 correct checkers; 3k–150k input tokens per review. Validators: 0 real bugs found, 5 rejections all "too strict about leading zeros / double spaces" (wrong direction, inputs are canonical anyway), tokens ×3. Defaults follow this: on for checkers, off for validators. |
+| `-arbiter` | **true** | LLM reviewer with a shell after the mechanical floor of checker synthesis (`internal/arbiter`) | Checkers, mutation study (5 planted bugs × 2 reviews): floor caught 0/10, arbiter **6/10**, 0 false rejections on 4 correct checkers; 3k–150k input tokens per review. |
 | `-hints` | false | g++ `-Wall -Wextra -Wshadow` output of the target in triage and attack prompts | **46/50**, 4.08M in, 18 min. Only 11 of 25 C++ targets have any warning; among them 8 proven vs 7 plain, proofs ~2× tokens. No measurable effect. |
 | `-lint` | false | fixed-buffer table (constant-sized arrays with resolved sizes) in prompts; ASan/UBSan run of the target on samples before triage and on up to 6 non-breaking candidates per round, findings into feedback | **46/50**, 3.17M in (cheapest arm, −30%), 19 min. Sanitizer fired once in the run (2-1, division by zero, on an input that was already a proof); nothing on samples for any of 25 C++ targets. On the stored breaking inputs it reports 2-1 ÷0, 2-4 signed overflow, 8-2 stack overflow, 8-3 global-buffer-overflow. Buffer table names 8-3's `edgeB[10002]` directly. Verdict: table worth keeping, sanitizer rarely has an input to work with. |
 | `-pair-tokens N` | 0 (unlimited) | input-token cap per pair, across strategies and feedback rounds | Not ablated. Required on the contest quota: 1.91M in/stage, a miss at unlimited costs ~660k. For a 25-pair final: validators 5×55k + checkers 2×70k leave ~60k per pair. |
@@ -26,7 +25,7 @@ TL 2 s, task 3 0.5 s, others 4 s).
 | `-seeds`, `-rounds`, `-max-strategies` | 40 / 2 / 4 | generator samples per round, feedback rounds, strategies per pair | Not ablated separately. |
 | `-label X` | — | writes to `data/exp/X/{breakers,work}` instead of `data/{breakers,work}` so arms do not share state | — |
 | `-only-pending` | true | skip pairs only after a server `HACKED`; local candidates do not close work | — |
-| `-specs` / `-arbiter-specs` | **true** / **true** | synthesise a task spec per task (`internal/spec`: validator + generator on speclib); its validate replaces the plain validator in the gate, its generator feeds the fuzzer | unmeasured against `-validators` alone on a full run; synthesis cost in the table below. Cached specs re-validate in ~2 s, 0 tokens |
+| `-arbiter-specs` | **true** | optional LLM review after the mechanical floor of the mandatory single C++ `spec(IO&)`; the same function drives ValidatorIO and GeneratorIO | spec synthesis is mandatory and has no standalone-validator fallback; synthesis cost is logged per task, cached specs revalidate with 0 tokens |
 | `-fuzz` | **true** | harness-side fuzzer per task over the spec's profiles (`internal/fuzz`), token-free, against every unproven wrong solution; proofs stored as `fuzz:<profile>` | smoke 2026-11-28 (tasks 1+8, `-label fuzz-smoke`, `-only-pending=false`): **8 of 10 pairs proven by the fuzzer** inside its 90 s head start (1-1, 1-3, 1-4, 1-5, 8-1..8-4; WA, 2×ML, TL, RE), 0 reference failures, 300 inputs/task in ~50 s. Run total 10/10, 283k in / 17.6k out for 10 pairs = 28k in/pair vs the 41k mean of the plain arm (and the workers re-attacked fuzz-proven pairs only because `-only-pending=false`). Full 50-pair ablation unmeasured. `data/exp/logs/fuzz-smoke.log` |
 | `-fuzz-max` | 300 | generated inputs per task | both smoke tasks hit the cap; unmeasured beyond it |
 | `-fuzz-head-start` | 90s | how long a task's pair workers wait for the fuzzer before the first model call; the fuzzer keeps running after | in the smoke all fuzz proofs landed within the head start; sweep unmeasured |
@@ -46,7 +45,21 @@ TL 2 s, task 3 0.5 s, others 4 s).
 `go run ./eval/baseline.go`: one request per pair, same gate, same checkers
 and answer modes → **5/50** (vs 45–48 for the pipeline).
 
+## Historical standalone-validator experiments
+
+The following Python-validator flags were removed by the C++ bidirectional-spec
+migration and are not current pipeline options. Their measurements are retained
+for ablation history only: `-validators` demoted **4 of 48** stored proofs
+(8-2 isolated vertex, 3-1 digits in names, 3-3 generator debug output used as
+input, 6-1 wrong element count), and rejected all 19 historical invalid-test
+submissions while accepting all 52 successful hacks. `-arbiter-validators`
+found no real bugs in five reviews and tripled token cost. These results do not
+describe the current mandatory C++ spec path.
+
 ## Synthesis costs
+
+The validator rows below are likewise historical Python artifacts, not a
+current production fallback.
 
 | artifact | arm | tasks | attempts | writer tokens in | arbiter tokens in |
 |---|---|---|---|---|---|

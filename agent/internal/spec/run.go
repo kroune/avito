@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -12,32 +11,28 @@ import (
 	"time"
 
 	"hackagent/internal/agent"
-	"hackagent/internal/runner"
 )
 
 // Timeouts of the spec's own processes. Variables so tests can shorten them.
 var (
-	// ValidateTimeout caps one validate run; the largest statement input is
-	// one or two megabytes and the reader is linear.
 	ValidateTimeout = 10 * time.Second
-	// GenerateTimeout caps one generate run. Two seconds is generous for a
-	// generator that writes a megabyte; the floor rejects slower ones because
-	// the fuzzer draws hundreds of inputs per task.
 	GenerateTimeout = 2 * time.Second
 )
 
-const tracebackMarker = "Traceback (most recent call last)"
+const (
+	maxGeneratedBytes  = 16 << 20
+	maxDiagnosticBytes = 16 << 10
+)
 
-// Validate runs spec.py validate on an input file. ok is true when the input
-// is accepted; reason is the spec's first stdout line. An exit code other than
-// 0 or 1, a timeout or a failure to start is err, never a verdict. It has the
-// shape of verify.Gate.Validate.
+// Validate runs the compiled spec in ValidatorIO mode. Exit 0 is valid, exit
+// 1 is invalid, and exit 2 (or a timeout/start failure) is a spec/harness
+// error. Errors are never converted into acceptance.
 func Validate(ctx context.Context, specPath, inputPath string) (ok bool, reason string, err error) {
 	absIn, err := filepath.Abs(inputPath)
 	if err != nil {
 		return false, "", err
 	}
-	o, err := execute(ctx, specPath, ValidateTimeout, "validate", absIn)
+	o, err := execute(ctx, specPath, ValidateTimeout, maxDiagnosticBytes, "validate", absIn)
 	if err != nil {
 		return false, o.reason, err
 	}
@@ -45,12 +40,6 @@ func Validate(ctx context.Context, specPath, inputPath string) (ok bool, reason 
 	case 0:
 		return true, o.reason, nil
 	case 1:
-		if o.crashed {
-			// CPython exits 1 on an uncaught exception. An input the spec
-			// cannot even parse is not one to submit, so it counts as a
-			// rejection with the exception as the reason, like validator.Run.
-			return false, "spec crashed: " + o.reason, nil
-		}
 		return false, o.reason, nil
 	default:
 		reason = o.reason
@@ -61,12 +50,19 @@ func Validate(ctx context.Context, specPath, inputPath string) (ok bool, reason 
 	}
 }
 
-// Generate runs spec.py gen and returns the produced input. A non-zero exit,
-// a timeout or empty output is an error carrying the spec's stderr.
+// Generate runs the same compiled spec in GeneratorIO mode. Generation is
+// deterministic for seed/profile, bounded in time and output, and internally
+// bounded to 64 rejection-sampling attempts by the C++ harness.
 func Generate(ctx context.Context, specPath string, seed int, profile string) ([]byte, error) {
-	o, err := execute(ctx, specPath, GenerateTimeout, "gen", strconv.Itoa(seed), profile)
+	if seed < 0 {
+		return nil, fmt.Errorf("spec seed must be non-negative: %d", seed)
+	}
+	o, err := execute(ctx, specPath, GenerateTimeout, maxGeneratedBytes, "gen", strconv.Itoa(seed), profile)
 	if err != nil {
 		return nil, err
+	}
+	if o.overflow {
+		return nil, fmt.Errorf("spec gen %s seed %d exceeded the %d-byte output cap", profile, seed, maxGeneratedBytes)
 	}
 	if o.code != 0 {
 		return nil, fmt.Errorf("spec gen %s seed %d exited %d: %s", profile, seed, o.code, o.reason)
@@ -77,9 +73,10 @@ func Generate(ctx context.Context, specPath string, seed int, profile string) ([
 	return o.stdout, nil
 }
 
-// Profiles lists the generator profiles the spec declares, in its order.
+// Profiles lists the harness-owned deterministic profiles. The binary also
+// answers this command without executing task code.
 func Profiles(ctx context.Context, specPath string) ([]string, error) {
-	o, err := execute(ctx, specPath, ValidateTimeout, "profiles")
+	o, err := execute(ctx, specPath, ValidateTimeout, maxDiagnosticBytes, "profiles")
 	if err != nil {
 		return nil, err
 	}
@@ -99,16 +96,16 @@ func Profiles(ctx context.Context, specPath string) ([]string, error) {
 }
 
 type outcome struct {
-	code    int
-	stdout  []byte
-	reason  string // first stdout line, else last stderr line
-	crashed bool   // exit 1 with a Python traceback
+	code     int
+	stdout   []byte
+	reason   string
+	overflow bool
 }
 
-// execute runs spec.py with the given arguments from its own directory, so
-// that speclib.py next to it is importable. err is set only for a timeout, a
-// cancelled context or a process that did not start.
-func execute(ctx context.Context, specPath string, timeout time.Duration, args ...string) (outcome, error) {
+// execute runs a compiled spec. Stdout and stderr are capped independently of
+// the process timeout, so a broken spec cannot grow harness memory without
+// bound. The generation path additionally rejects stdout overflow.
+func execute(ctx context.Context, specPath string, timeout time.Duration, stdoutLimit int, args ...string) (outcome, error) {
 	var o outcome
 	abs, err := filepath.Abs(specPath)
 	if err != nil {
@@ -116,16 +113,17 @@ func execute(ctx context.Context, specPath string, timeout time.Duration, args .
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, runner.PythonPath(), append([]string{abs}, args...)...)
+	cmd := exec.CommandContext(cctx, abs, args...)
 	agent.IsolateProcess(cmd)
 	cmd.Dir = filepath.Dir(abs)
-	cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")
-	var stdout bytes.Buffer
-	var stderr limited
-	stderr.limit = 16 << 10
+	var stdout cappedBuffer
+	stdout.limit = stdoutLimit
+	var stderr cappedBuffer
+	stderr.limit = maxDiagnosticBytes
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	runErr := cmd.Run()
 	o.stdout = stdout.Bytes()
+	o.overflow = stdout.overflow
 	o.reason = reasonOf(stdoutHead(o.stdout), stderr.String())
 	if cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		return o, fmt.Errorf("spec %s timed out after %s", strings.Join(args, " "), timeout)
@@ -137,7 +135,9 @@ func execute(ctx context.Context, specPath string, timeout time.Duration, args .
 		return o, fmt.Errorf("spec did not start: %v", runErr)
 	}
 	o.code = cmd.ProcessState.ExitCode()
-	o.crashed = o.code == 1 && strings.Contains(stderr.String(), tracebackMarker)
+	if o.code < 0 {
+		return o, fmt.Errorf("spec %s terminated by signal: %v", strings.Join(args, " "), runErr)
+	}
 	return o, nil
 }
 
@@ -170,22 +170,26 @@ func clip(s string, n int) string {
 	return s[:n] + "…"
 }
 
-type limited struct {
-	buf   strings.Builder
-	limit int
+type cappedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
 }
 
-func (l *limited) Write(p []byte) (int, error) {
-	room := l.limit - l.buf.Len()
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	room := b.limit - b.buf.Len()
 	if room <= 0 {
+		b.overflow = b.overflow || len(p) > 0
 		return len(p), nil
 	}
 	if len(p) > room {
-		l.buf.Write(p[:room])
+		b.buf.Write(p[:room])
+		b.overflow = true
 		return len(p), nil
 	}
-	l.buf.Write(p)
+	b.buf.Write(p)
 	return len(p), nil
 }
 
-func (l *limited) String() string { return l.buf.String() }
+func (b *cappedBuffer) Bytes() []byte  { return b.buf.Bytes() }
+func (b *cappedBuffer) String() string { return b.buf.String() }

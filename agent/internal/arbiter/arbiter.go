@@ -27,6 +27,7 @@ import (
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
+	specbuild "hackagent/internal/spec"
 	"hackagent/internal/synth"
 )
 
@@ -172,12 +173,12 @@ func (a *LLM) Review(ctx context.Context, t model.Task, spec synth.Spec, _ any, 
 // the program, not the writer's reasoning about it. When the writer's
 // workspace is absent, the statement and samples come from the task.
 func seed(t model.Task, ws *agent.Workspace, writerDir, artifactName string, source []byte) error {
-	for _, f := range []string{"statement.md", "harness.py", "speclib.py", "correct.py", "correct.cpp", "correct.sh"} {
+	for _, f := range []string{"statement.md", "harness.py", "failing.in", "io.hpp", "main.cpp", "validator.cpp", "generator.cpp", "build.sh", "correct.py", "correct.cpp", "correct.sh"} {
 		if err := copyFile(filepath.Join(writerDir, f), filepath.Join(ws.Root, f)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 	}
-	for _, d := range []string{"samples", "refs", "reject"} {
+	for _, d := range []string{"samples", "refs", "reject", "vendor"} {
 		if err := copyDir(filepath.Join(writerDir, d), filepath.Join(ws.Root, d)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -310,11 +311,24 @@ func (a *LLM) confirm(ctx context.Context, t model.Task, spec synth.Spec, ws *ag
 		return input, false
 	}
 
-	// Run the original artifact, never the copy in the reviewer's workspace:
-	// the reviewer can write files there and an edited copy proves nothing.
+	// Run the original artifact, never the copy in the reviewer's workspace.
+	// C++ specs are rebuilt from that original with embedded harness sources,
+	// not with anything the reviewer could edit.
+	binary := filepath.Join(ws.Root, "original-spec.bin")
+	if spec.Kind == "spec" {
+		if err := specbuild.Compile(ctx, artifact, binary); err != nil {
+			a.logf("[arbiter spec %d] original C++ artifact no longer compiles (%v), accepting", t.ID, err)
+			return input, false
+		}
+	}
 	cctx, cancel := context.WithTimeout(ctx, runTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, runner.PythonPath(), args...)
+	var cmd *exec.Cmd
+	if spec.Kind == "spec" {
+		cmd = exec.CommandContext(cctx, binary, "validate", inPath)
+	} else {
+		cmd = exec.CommandContext(cctx, runner.PythonPath(), args...)
+	}
 	agent.IsolateProcess(cmd)
 	cmd.Dir = ws.Root
 	cmd.Env = append(os.Environ(), "PYTHONHASHSEED=0", "PYTHONDONTWRITEBYTECODE=1")

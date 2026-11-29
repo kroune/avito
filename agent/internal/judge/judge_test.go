@@ -37,7 +37,20 @@ func newJudge(t *testing.T) *Judge {
 	}
 	local := runner.NewLocal(filepath.Join(dir, "bin"), dir)
 	local.CPUPaddingMS = 500
-	return &Judge{Tasks: []model.Task{task}, Runner: local}
+	return &Judge{
+		Tasks: []model.Task{task}, Runner: local,
+		ValidatorFor: func(model.Task) string { return "/fixture/task.spec" },
+		Validate: func(_ context.Context, _, input string) (bool, string, error) {
+			raw, err := os.ReadFile(input)
+			if err != nil {
+				return false, "read", err
+			}
+			if strings.HasPrefix(string(raw), "+") {
+				return false, "numeric plus sign", nil
+			}
+			return true, "ok", nil
+		},
+	}
 }
 
 func TestVerdicts(t *testing.T) {
@@ -46,19 +59,33 @@ func TestVerdicts(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, verdict string
 	}{
-		{"1-1.in", "1 2\n", VerdictNoHack},          // below the bug's branch
-		{"1-1.in", "7 2\n", VerdictHack},            // wrong answer
-		{"1-2.in", "200 1\n", VerdictHack},          // assertion, RE
-		{"1-1.in", "+1 2\n", VerdictInvalid},        // plus sign, byte rule
-		{"1-1.in", "\n1 2\n", VerdictInvalid},       // leading blank line
-		{"1-9.in", "1 2\n", VerdictInvalid},         // unknown solution
-		{"nonsense.txt", "1 2\n", VerdictInvalid},   // bad name
-		{"1-1.in", "1 2 ", VerdictNoHack},           // trailing blank, accepted shape
+		{"1-1.in", "1 2\n", VerdictNoHack},        // below the bug's branch
+		{"1-1.in", "7 2\n", VerdictHack},          // wrong answer
+		{"1-2.in", "200 1\n", VerdictHack},        // assertion, RE
+		{"1-1.in", "+1 2\n", VerdictInvalid},      // plus sign, byte rule
+		{"1-1.in", "\n1 2\n", VerdictInvalid},     // leading blank line
+		{"1-9.in", "1 2\n", VerdictInvalid},       // unknown solution
+		{"nonsense.txt", "1 2\n", VerdictInvalid}, // bad name
+		{"1-1.in", "1 2 ", VerdictNoHack},         // trailing blank, accepted shape
 	} {
 		got := j.File(ctx, tc.name, []byte(tc.input))
 		if got.Verdict != tc.verdict {
 			t.Errorf("%s %q: verdict %q (%s), want %q", tc.name, tc.input, got.Verdict, got.Detail, tc.verdict)
 		}
+	}
+}
+
+func TestJudgeUsesTaskInputLimit(t *testing.T) {
+	j := newJudge(t)
+	j.Tasks[0].Limits.MaxInputB = 5
+	got := j.File(context.Background(), "1-1.in", []byte("12 34\n"))
+	if got.Verdict != VerdictInvalid || !strings.Contains(got.Detail, "statement limit is 5") {
+		t.Fatalf("oversized task input was not invalid: %+v", got)
+	}
+	j.Tasks[0].Limits.MaxInputB = 6
+	got = j.File(context.Background(), "1-1.in", []byte("12 34\n"))
+	if got.Verdict != VerdictHack {
+		t.Fatalf("the same bytes must be judged under the new task's own cap: %+v", got)
 	}
 }
 

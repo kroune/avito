@@ -1,38 +1,27 @@
-// Package spec synthesises, validates and runs task specs: one Python module
-// per task, written by the model on top of the harness-owned speclib, that
-// knows the statement's input format well enough to both validate an input
-// and generate one. A spec is the testlib of a task: the fuzzer draws inputs
-// from its generator, the gate asks its validator before anything runs, and
-// the attacking model gets both so it can check its own cases.
+// Package spec synthesises, validates and runs one C++ bidirectional input
+// description per task. The model writes only void spec(IO&); harness-owned
+// ValidatorIO (testlib) and GeneratorIO (jngen) execute that same function.
+// Generator/validator format disagreement is therefore impossible by
+// construction: both directions share every read/write, line and constraint.
 //
-// # Spec contract
+// Cached artifacts are immutable <id>-<sourcehash>.cpp/.spec pairs under a
+// version directory. An atomically replaced <id>.current manifest selects the
+// pair, so readers and workspace copies never mix generations. The executable
+// is the production interface:
 //
-// spec.py is a standard-library Python 3 module next to speclib.py defining
+//	spec validate <file>     exit 0 valid / 1 invalid / 2 spec or harness error
+//	spec gen <seed> <profile>
+//	spec profiles
 //
-//	PROFILES                       ordered list of generator profile names
-//	validate(data: bytes) -> (ok: bool, reason: str)
-//	generate(seed: int, profile: str) -> bytes
-//
-// and ending in speclib.cli(validate, generate, PROFILES), so that
-//
-//	python3 spec.py validate <file>     exits 0 or 1 and prints the reason
-//	python3 spec.py gen <seed> <profile> prints one input
-//	python3 spec.py profiles            lists the profiles
-//
-// validate must use speclib.Reader, which enforces the judge's byte rules;
-// spec.py adds the statement's ranges, counts and promises. generate must
-// produce inputs that validate accepts and that the reference solution
-// survives within the task's limits, varied by seed within each profile.
-//
-// A spec is accepted only after the mechanical floor in floor.go passes and,
-// by default, an LLM arbiter failed to break it. Every rejection, from the
-// floor, the arbiter or later from the fuzzer, is appended to
-// <id>.failures.jsonl and shown to the writer of the next attempt.
+// The mechanical floor checks samples, malformed mutations, every profile,
+// reference-solution survival and seed variety. Failures are appended to
+// <id>.failures.jsonl; the last 12 and the current failing input are concrete
+// feedback for a bounded synthesis retry.
 package spec
 
 import (
 	"context"
-	_ "embed"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hackagent/internal/agent"
@@ -49,45 +39,37 @@ import (
 	"hackagent/internal/synth"
 )
 
-// SpecLib is the harness-owned Python module every spec.py imports. It is
-// written next to every installed spec and into every workspace that gets a
-// spec, so the file on disk is always the one this binary knows.
-//
-//go:embed speclib.py
-var SpecLib string
-
-// SpecLibName is the file name speclib is installed under.
-const SpecLibName = "speclib.py"
-
-// RequiredProfiles must all appear in PROFILES, in this order of priority.
-// The fuzzer drains them in this order: the cheap, sharp families first.
 var RequiredProfiles = []string{"boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size"}
 
 const (
-	maxFeedbackRounds = 3
-	synthWall         = 8 * time.Minute
-	artifactName      = "spec.py"
-	contract          = "spec.py defines PROFILES, validate(data: bytes) -> (ok, reason) and generate(seed, profile) -> bytes on top of speclib and ends in speclib.cli(validate, generate, PROFILES). python3 spec.py validate <file> (or python3 spec.py <file>) exits 0 when the file satisfies every constraint and promise of the statement and the judge's byte rules, exits 1 with the reason on the first stdout line when it does not, and exits 2 only on a bug of the spec itself. python3 spec.py gen <seed> <profile> prints one input that validate accepts and that the author's solution survives within the limits."
+	defaultMaxAttempts = 3
+	synthWall          = 8 * time.Minute
+	artifactName       = "spec.cpp"
+	binarySuffix       = ".spec"
+	contract           = "spec.cpp contains exactly one task-specific void spec(IO&) function. The harness compiles it with C++17 against its own ValidatorIO (testlib) and GeneratorIO (jngen). ./spec.bin validate <file> exits 0 for valid input, 1 for malformed or constraint-violating input, and 2 for a spec/harness error. ./spec.bin gen <seed> <profile> emits an input through the same function and ./spec.bin profiles lists boundary_min, boundary_max, degenerate, tiny, small, random, max_size. The body uses io.integer/size/array/token/tree/eoln/eof/ensure; if (io.is_gen()) is reserved for exceptional constructive output."
 	// FloorSeeds is how many seeds per profile the floor samples.
-	FloorSeeds = 5
-	// maxFailuresShown bounds the history echoed into the writer's prompt.
+	FloorSeeds       = 5
 	maxFailuresShown = 12
 )
 
-// Synth produces validated specs with the agent loop and caches them.
+// Synth produces validated C++ specs with the agent loop and caches them.
 type Synth struct {
 	LLM      *llm.Client
-	Runner   runner.Runner // runs the reference on generated inputs
-	Dir      string        // cache dir, e.g. data/specs; files <taskID>.py, <taskID>.failures.jsonl
+	Runner   runner.Runner
+	Dir      string
 	Logf     func(string, ...any)
-	MaxTurns int           // default 12
-	Arbiter  synth.Arbiter // second opinion after the floor, on by default in the CLI
-	// LastResult is the outcome of the most recent synthesis, for reports.
-	LastResult synth.Result
+	MaxTurns int
+	// MaxAttempts bounds complete writer/floor attempts, default 3.
+	MaxAttempts int
+	Arbiter     synth.Arbiter
+	LastResult  synth.Result
+
+	taskLocks    sync.Map // task ID -> *sync.Mutex, serialises live replacement
+	failureLocks sync.Map // task ID -> *sync.Mutex, serialises JSONL appends
+	resultMu     sync.Mutex
 }
 
-// Failure is one recorded rejection of a spec: by the floor, by the arbiter
-// or by the fuzzer when the reference failed on a generated input.
+// Failure is one recorded rejection or runtime diagnosis of a spec.
 type Failure struct {
 	Time    time.Time `json:"time"`
 	Source  string    `json:"source"` // floor, arbiter, fuzz
@@ -97,41 +79,88 @@ type Failure struct {
 	Got     string    `json:"got,omitempty"`
 	Profile string    `json:"profile,omitempty"`
 	Seed    int       `json:"seed,omitempty"`
-	Input   string    `json:"input,omitempty"` // clipped
+	Input   string    `json:"input,omitempty"`
 }
 
-// state is what Seed hands to the floor and the prompts: the failure history
-// and the inputs a fresh spec must reject because the reference crashed on
-// them.
 type state struct {
-	failures   []Failure
-	mustReject []Failure
+	failures []Failure
+	current  *Failure
 }
 
-// Path returns where the cached spec of a task lives.
-func (s *Synth) Path(taskID int) string {
-	return filepath.Join(s.Dir, strconv.Itoa(taskID)+".py")
+func (s *Synth) manifestPath(taskID int) string {
+	return filepath.Join(s.Dir, strconv.Itoa(taskID)+".current")
 }
 
-// FailuresPath returns the failure log of a task.
-func (s *Synth) FailuresPath(taskID int) string {
-	return filepath.Join(s.Dir, strconv.Itoa(taskID)+".failures.jsonl")
+func (s *Synth) currentVersion(taskID int) string {
+	raw, err := os.ReadFile(s.manifestPath(taskID))
+	if err != nil {
+		return ""
+	}
+	version := strings.TrimSpace(string(raw))
+	if version == "" || filepath.Base(version) != version || version == "." || version == ".." {
+		return ""
+	}
+	return version
 }
 
-// Cached returns the cached spec path when the file exists, else "". It has
-// the shape of verify.Gate.ValidatorFor.
-func (s *Synth) Cached(t model.Task) string {
-	p := s.Path(t.ID)
-	if st, err := os.Stat(p); err == nil && st.Size() > 0 {
-		return p
+func (s *Synth) versionPaths(taskID int, version string) (string, string) {
+	base := fmt.Sprintf("%d-%s", taskID, version)
+	dir := filepath.Join(s.Dir, "versions", strconv.Itoa(taskID), version)
+	return filepath.Join(dir, base+".cpp"), filepath.Join(dir, base+binarySuffix)
+}
+
+// Clear deselects the current version. Immutable versions remain available to
+// readers that already received their paths and for crash recovery/auditing.
+func (s *Synth) Clear(taskID int) error {
+	err := os.Remove(s.manifestPath(taskID))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// SourceForBinary maps a cached executable back to its one task source.
+func SourceForBinary(path string) string {
+	if strings.HasSuffix(path, binarySuffix) {
+		return strings.TrimSuffix(path, binarySuffix) + ".cpp"
 	}
 	return ""
 }
 
-// Ensure returns the path of a validated spec for the task, synthesising it
-// when the cache has none. A cached spec is re-validated by the floor on
-// every call and needs no LLM when it passes.
+func (s *Synth) FailuresPath(taskID int) string {
+	return filepath.Join(s.Dir, strconv.Itoa(taskID)+".failures.jsonl")
+}
+
+// Cached returns one immutable, coherent source/executable generation. Old
+// unversioned Python and separately installed C++ files are not selected.
+func (s *Synth) Cached(t model.Task) string {
+	version := s.currentVersion(t.ID)
+	if version == "" {
+		return ""
+	}
+	source, binary := s.versionPaths(t.ID, version)
+	ss, err := os.Stat(source)
+	if err != nil || ss.Size() == 0 {
+		return ""
+	}
+	bs, err := os.Stat(binary)
+	if err != nil || bs.Size() == 0 || !bs.Mode().IsRegular() || bs.Mode().Perm()&0o111 == 0 {
+		return ""
+	}
+	return binary
+}
+
+// Ensure returns a floor-validated compiled spec, synthesising it when absent.
+// Per-task locking prevents concurrent Ensure/Resynth workspace deletion and
+// live-file replacement races.
 func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
+	mu := s.taskLock(t.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.ensureLocked(ctx, t)
+}
+
+func (s *Synth) ensureLocked(ctx context.Context, t model.Task) (string, error) {
 	if len(t.Samples) == 0 {
 		return "", fmt.Errorf("spec: task %d has no samples to validate against", t.ID)
 	}
@@ -139,9 +168,6 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 		return "", errors.New("spec: no runner")
 	}
 	if p := s.Cached(t); p != "" {
-		if err := s.installLib(); err != nil {
-			return "", err
-		}
 		err := s.floor(ctx, t, &state{}, p)
 		if err == nil {
 			return p, nil
@@ -150,44 +176,56 @@ func (s *Synth) Ensure(ctx context.Context, t model.Task) (string, error) {
 		if !errors.As(err, &ce) {
 			return "", err
 		}
-		bad := p + ".rejected"
-		_ = os.Rename(p, bad)
-		s.logf("spec: cached spec for task %d failed the floor (%v), moved to %s", t.ID, err, bad)
+		manifest := s.manifestPath(t.ID)
+		_ = os.Rename(manifest, manifest+".rejected")
+		s.logf("spec: cached spec for task %d failed the floor (%v), deselected; immutable version retained for diagnosis", t.ID, err)
 		s.RecordFailure(t.ID, failureOf("floor", 0, ce))
 	}
-	return s.synthesise(ctx, t, nil)
+	return s.synthesiseLocked(ctx, t, nil)
 }
 
-// Resynth runs synthesis again after the fuzzer found the reference failing
-// on a generated input, which is a bug of the spec: either generate broke a
-// promise of the statement or it produced more than the reference can take.
-// The caller has recorded the failure already; when the reference crashed on
-// the input, it becomes a case the new validate must reject. The old spec
-// stays installed until a new one passes.
+// Resynth sends the current generator, validation or reference failure back to
+// the writer. It does not blindly require the bytes to be rejected: the model
+// must diagnose whether generation, validation, or its size policy was wrong.
+// The old executable remains live until a replacement passes the full floor.
 func (s *Synth) Resynth(ctx context.Context, t model.Task, f Failure) (string, error) {
-	var must []Failure
-	if f.Got != "" && !strings.Contains(f.Got, string(model.VerdictTL)) {
-		must = append(must, f)
-	}
-	return s.synthesise(ctx, t, must)
+	mu := s.taskLock(t.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.synthesiseLocked(ctx, t, &f)
 }
 
-func (s *Synth) synthesise(ctx context.Context, t model.Task, mustReject []Failure) (string, error) {
+func (s *Synth) synthesiseLocked(ctx context.Context, t model.Task, current *Failure) (string, error) {
 	if s.LLM == nil {
 		return "", errors.New("spec: no LLM client")
 	}
-	wsDir := filepath.Join(s.Dir, "work", strconv.Itoa(t.ID))
-	res, err := synth.Run(ctx, s.options(), t, s.specWith(mustReject), wsDir)
+	workRoot := filepath.Join(s.Dir, "work")
+	if err := os.MkdirAll(workRoot, 0o755); err != nil {
+		return "", err
+	}
+	// synth.Run recreates its workspace. Process-unique directories prevent a
+	// second hackagent process from deleting an active writer's files.
+	wsDir, err := os.MkdirTemp(workRoot, strconv.Itoa(t.ID)+"-")
+	if err != nil {
+		return "", err
+	}
+	res, err := synth.Run(ctx, s.options(), t, s.specWith(current), wsDir)
+	s.resultMu.Lock()
 	s.LastResult = res
+	s.resultMu.Unlock()
 	for i, rej := range res.Rejections {
-		if strings.HasPrefix(rej, "case arbiter") {
+		switch {
+		case strings.HasPrefix(rej, "case arbiter"):
 			s.RecordFailure(t.ID, Failure{Time: time.Now(), Source: "arbiter", Attempt: i + 1, Case: rej})
+		case strings.HasPrefix(rej, "case artifact"):
+			s.RecordFailure(t.ID, Failure{Time: time.Now(), Source: "floor", Attempt: i + 1,
+				Case: "artifact location", Got: rej, Want: "the declared spec.cpp artifact exists and is readable"})
 		}
 	}
 	if err != nil {
 		return "", err
 	}
-	path, err := s.install(t, res.Artifact)
+	path, err := s.install(ctx, t, res.Artifact)
 	if err != nil {
 		return "", err
 	}
@@ -196,31 +234,44 @@ func (s *Synth) synthesise(ctx context.Context, t model.Task, mustReject []Failu
 	return path, nil
 }
 
-// Spec is the task spec as a synthesis spec: what to seed, what to ask, how
-// to accept.
 func (s *Synth) Spec() synth.Spec { return s.specWith(nil) }
 
-func (s *Synth) specWith(mustReject []Failure) synth.Spec {
+func (s *Synth) specWith(current *Failure) synth.Spec {
 	return synth.Spec{
-		Kind:     "spec",
-		Artifact: artifactName,
-		Contract: contract,
+		Kind: "spec", Artifact: artifactName, Contract: contract,
 		Seed: func(_ context.Context, t model.Task, ws *agent.Workspace) (any, error) {
-			st := &state{failures: s.loadFailures(t.ID), mustReject: mustReject}
+			st := &state{failures: s.loadFailures(t.ID), current: current}
 			return st, seedWorkspace(t, ws, st)
 		},
 		System: systemPrompt,
 		Task:   func(t model.Task, st any) string { return taskPrompt(t, st.(*state)) },
 		Validate: func(ctx context.Context, t model.Task, st any, artifact string) error {
-			err := s.floor(ctx, t, st.(*state), artifact)
+			binary := artifact + ".bin"
+			if err := Compile(ctx, artifact, binary); err != nil {
+				var compileErr *CompileError
+				if errors.As(err, &compileErr) {
+					return &CaseError{Case: "compile", Want: "one C++17 void spec(IO&) using only the harness IO contract", Got: compileErr.Diagnostics}
+				}
+				return err
+			}
+			err := s.floor(ctx, t, st.(*state), binary)
 			var ce *synth.CaseError
 			if errors.As(err, &ce) {
 				s.RecordFailure(t.ID, failureOf("floor", 0, ce))
 			}
 			return err
 		},
-		Feedback: feedbackPrompt,
+		Feedback: func(verr error, ev agent.Event, round int) string {
+			return feedbackPrompt(verr, ev, round, s.maxAttempts())
+		},
 	}
+}
+
+func (s *Synth) maxAttempts() int {
+	if s.MaxAttempts > 0 {
+		return s.MaxAttempts
+	}
+	return defaultMaxAttempts
 }
 
 func (s *Synth) options() synth.Options {
@@ -228,35 +279,91 @@ func (s *Synth) options() synth.Options {
 	if turns <= 0 {
 		turns = 12
 	}
-	return synth.Options{LLM: s.LLM, Logf: s.Logf, MaxTurns: turns, MaxRounds: maxFeedbackRounds, Wall: synthWall, Arbiter: s.Arbiter}
+	attempts := s.maxAttempts()
+	if attempts < 1 {
+		attempts = 1
+	}
+	return synth.Options{LLM: s.LLM, Logf: s.Logf, MaxTurns: turns,
+		MaxRounds: attempts - 1, MaxAttempts: attempts, Wall: synthWall, Arbiter: s.Arbiter}
 }
 
-func (s *Synth) install(t model.Task, src string) (string, error) {
+// Install compiles and selects a coherent immutable version. It is exported
+// for explicit local-only fixtures/tooling as well as production synthesis.
+func (s *Synth) Install(ctx context.Context, t model.Task, src string) (string, error) {
+	mu := s.taskLock(t.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	return s.install(ctx, t, src)
+}
+
+// install builds source and executable together in an invisible temporary
+// directory, atomically publishes that complete version, then atomically moves
+// the manifest. A crash at any earlier point leaves the previous pair selected.
+func (s *Synth) install(ctx context.Context, t model.Task, src string) (string, error) {
 	raw, err := os.ReadFile(src)
 	if err != nil {
 		return "", err
 	}
-	if err := s.installLib(); err != nil {
+	version := fmt.Sprintf("%x", sha256.Sum256(raw))
+	versionRoot := filepath.Join(s.Dir, "versions", strconv.Itoa(t.ID))
+	if err := os.MkdirAll(versionRoot, 0o755); err != nil {
 		return "", err
 	}
-	dst := s.Path(t.ID)
-	if err := os.WriteFile(dst, raw, 0o644); err != nil {
+	tmpDir, err := os.MkdirTemp(versionRoot, ".install-")
+	if err != nil {
 		return "", err
 	}
-	return dst, nil
+	defer os.RemoveAll(tmpDir)
+	finalSource, finalBinary := s.versionPaths(t.ID, version)
+	finalDir := filepath.Dir(finalSource)
+	tmpSource := filepath.Join(tmpDir, filepath.Base(finalSource))
+	tmpBinary := filepath.Join(tmpDir, filepath.Base(finalBinary))
+	if err := os.WriteFile(tmpSource, raw, 0o644); err != nil {
+		return "", err
+	}
+	if err := Compile(ctx, tmpSource, tmpBinary); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(tmpBinary, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpDir, finalDir); err != nil {
+		// Another process may have published the identical source hash. It is
+		// usable only if its complete pair is present; otherwise preserve the
+		// previous manifest and report the failed installation.
+		if st, statErr := os.Stat(finalBinary); statErr != nil || st.Size() == 0 {
+			return "", err
+		}
+	}
+	if err := writeAtomic(s.manifestPath(t.ID), []byte(version+"\n"), 0o644); err != nil {
+		return "", err
+	}
+	return finalBinary, nil
 }
 
-// installLib writes the embedded speclib next to the specs. It is rewritten
-// on every start so a spec always runs against the library of this binary.
-func (s *Synth) installLib() error {
-	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+func writeAtomic(path string, raw []byte, mode os.FileMode) error {
+	fh, err := os.CreateTemp(filepath.Dir(path), ".atomic-*")
+	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(s.Dir, SpecLibName), []byte(SpecLib), 0o644)
+	tmp := fh.Name()
+	defer os.Remove(tmp)
+	if err = fh.Chmod(mode); err == nil {
+		_, err = fh.Write(raw)
+	}
+	if closeErr := fh.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
-// RecordFailure appends one rejection to the task's failure log.
 func (s *Synth) RecordFailure(taskID int, f Failure) {
+	mu := lockMap(&s.failureLocks, taskID)
+	mu.Lock()
+	defer mu.Unlock()
 	if f.Time.IsZero() {
 		f.Time = time.Now()
 	}
@@ -264,21 +371,25 @@ func (s *Synth) RecordFailure(taskID int, f Failure) {
 		f.Input = f.Input[:2000] + "…"
 	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		s.logf("spec: record task %d failure history: %v", taskID, err)
 		return
 	}
 	fh, err := os.OpenFile(s.FailuresPath(taskID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
+		s.logf("spec: record task %d failure history at %s: %v", taskID, s.FailuresPath(taskID), err)
 		return
 	}
 	defer fh.Close()
 	raw, err := json.Marshal(f)
 	if err != nil {
+		s.logf("spec: encode task %d failure history: %v", taskID, err)
 		return
 	}
-	fh.Write(append(raw, '\n'))
+	if _, err := fh.Write(append(raw, '\n')); err != nil {
+		s.logf("spec: append task %d failure history: %v", taskID, err)
+	}
 }
 
-// loadFailures returns the recorded failures of a task, oldest first.
 func (s *Synth) loadFailures(taskID int) []Failure {
 	raw, err := os.ReadFile(s.FailuresPath(taskID))
 	if err != nil {
@@ -298,7 +409,15 @@ func (s *Synth) loadFailures(taskID int) []Failure {
 }
 
 func failureOf(source string, attempt int, ce *synth.CaseError) Failure {
-	return Failure{Time: time.Now(), Source: source, Attempt: attempt, Case: ce.Case, Want: ce.Want, Got: ce.Got, Input: ce.Target}
+	return Failure{Time: time.Now(), Source: source, Attempt: attempt,
+		Case: ce.Case, Want: ce.Want, Got: ce.Got, Input: ce.Target}
+}
+
+func (s *Synth) taskLock(taskID int) *sync.Mutex { return lockMap(&s.taskLocks, taskID) }
+
+func lockMap(m *sync.Map, key int) *sync.Mutex {
+	v, _ := m.LoadOrStore(key, &sync.Mutex{})
+	return v.(*sync.Mutex)
 }
 
 func (s *Synth) logf(format string, args ...any) {

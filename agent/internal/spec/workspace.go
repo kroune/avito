@@ -12,26 +12,21 @@ import (
 	"hackagent/internal/runner"
 )
 
-// seedWorkspace gives the writer what the floor will use: the author's
-// solution and a launcher for it, the statement, the samples, speclib.py and
-// harness.py, which runs the same acceptance tests the Go side applies.
-// Inputs a fresh spec must reject are written under reject/.
+// seedWorkspace gives the writer the reference, statement, samples, vendored
+// C++ harness and a harness.py that invokes the same compiled binary as Go.
 func seedWorkspace(t model.Task, ws *agent.Workspace, st *state) error {
 	files := map[string]string{
 		"correct" + extOf(t.Correct.Lang): t.Correct.Source,
 		"correct.sh":                      runner.Launcher("correct", t.Correct.Lang),
 		"statement.md":                    t.Statement,
-		SpecLibName:                       SpecLib,
 		"harness.py":                      harnessFor(t),
 	}
 	for i, sm := range t.Samples {
 		files[fmt.Sprintf("samples/%d.in", i+1)] = withNewline(sm.Input)
 		files[fmt.Sprintf("samples/%d.out", i+1)] = withNewline(sm.Output)
 	}
-	for i, f := range st.mustReject {
-		if f.Input != "" {
-			files[fmt.Sprintf("reject/%d.in", i+1)] = f.Input
-		}
+	if st.current != nil && st.current.Input != "" {
+		files["failing.in"] = st.current.Input
 	}
 	for name, body := range files {
 		path, err := ws.Resolve(name)
@@ -49,7 +44,7 @@ func seedWorkspace(t model.Task, ws *agent.Workspace, st *state) error {
 			return err
 		}
 	}
-	return nil
+	return MaterializeSupport(ws.Root)
 }
 
 func extOf(lang string) string {
@@ -82,24 +77,12 @@ func quoteAll(xs []string) string {
 	return strings.Join(q, ", ")
 }
 
-// harnessPy mirrors floor.go: the Go side is authoritative, this file lets
-// the writer iterate without guessing. Placeholders are filled per task.
+// harnessPy mirrors floor.go but is writer-facing. Python is only the test
+// driver here; the task format itself exists exclusively in spec.cpp.
 const harnessPy = `#!/usr/bin/env python3
-"""Acceptance tests for spec.py, the same ones the harness applies.
+"""Acceptance tests for one bidirectional C++ spec.cpp.
 
-  profiles                     PROFILES lists every required profile
-  sample N / accept            validate accepts samples/N.in
-  sample N / extra-token       rejects the sample with "xyz" appended on a new line
-  sample N / drop-last-token   rejects the sample without its last token
-  sample N / plus-sign         rejects the sample with "+" before its first integer
-  sample N / blank-first-line  rejects the sample with a blank line in front
-  sample N / lone-cr           rejects the sample with its first blank replaced by CR
-  reject/K.in                  rejects every file under reject/ (previous spec outputs the author's solution crashed on)
-  profile P seed K             generate finishes within __GEN_TIMEOUT__ s, output within __MAX_BYTES__ bytes,
-                               validate accepts it, ./correct.sh survives it within __TL_MS__ ms,
-                               and at least 2 of __SEEDS__ seeds differ
-
-Usage: python3 harness.py [spec.py]
+Usage: python3 harness.py [spec.cpp]
 """
 import hashlib
 import os
@@ -108,15 +91,13 @@ import subprocess
 import sys
 import time
 
-SPEC = sys.argv[1] if len(sys.argv) > 1 else "spec.py"
-PY = sys.executable
+SPEC = sys.argv[1] if len(sys.argv) > 1 else "spec.cpp"
+BINARY = ".harness-spec.bin"
 TL_MS = __TL_MS__
 MAX_BYTES = __MAX_BYTES__
 SEEDS = __SEEDS__
 GEN_TIMEOUT = __GEN_TIMEOUT__
 REQUIRED = __REQUIRED__
-TRACEBACK = "Traceback (most recent call last)"
-
 failed = 0
 total = 0
 
@@ -134,23 +115,22 @@ def run_validate(data):
     with open(path, "wb") as f:
         f.write(data)
     try:
-        p = subprocess.run([PY, SPEC, "validate", path], capture_output=True, text=True, timeout=10)
+        p = subprocess.run([os.path.abspath(BINARY), "validate", path],
+                           capture_output=True, text=True, timeout=10)
     except subprocess.TimeoutExpired:
-        return None, "timed out", False
+        return None, "timed out"
     out = [l.strip() for l in p.stdout.splitlines() if l.strip()]
     err = [l.strip() for l in p.stderr.splitlines() if l.strip()]
     reason = out[0] if out else (err[-1] if err else "")
-    return p.returncode, reason[:200], TRACEBACK in p.stderr
+    return p.returncode, reason[:200]
 
 
 def expect(name, data, want_ok, rule):
-    code, reason, crashed = run_validate(data)
+    code, reason = run_validate(data)
     if code is None:
-        report(False, name, "validate " + reason)
+        report(False, name, "validate timed out")
     elif code not in (0, 1):
-        report(False, name, "exit %d is a bug of the spec (only 0 and 1 are verdicts): %s" % (code, reason))
-    elif crashed:
-        report(False, name, "uncaught exception: " + reason)
+        report(False, name, "exit %s is a spec/harness error: %s" % (code, reason))
     elif (code == 0) != want_ok:
         report(False, name, "exit %d (%s); %s" % (code, reason, rule))
     else:
@@ -187,7 +167,17 @@ def main():
     if not os.path.exists(SPEC):
         print("no such spec: %s" % SPEC)
         sys.exit(2)
-    p = subprocess.run([PY, SPEC, "profiles"], capture_output=True, text=True)
+    try:
+        build = subprocess.run(["./build.sh", SPEC, BINARY], capture_output=True,
+                               text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        report(False, "compile", "C++17 compilation timed out")
+        sys.exit(1)
+    report(build.returncode == 0, "compile", (build.stderr or build.stdout)[-4000:])
+    if build.returncode != 0:
+        sys.exit(1)
+
+    p = subprocess.run([os.path.abspath(BINARY), "profiles"], capture_output=True, text=True)
     profiles = [l.strip() for l in p.stdout.splitlines() if l.strip()]
     missing = [r for r in REQUIRED if r not in profiles]
     report(p.returncode == 0 and not missing, "profiles",
@@ -208,23 +198,19 @@ def main():
             expect("sample %s / drop-last-token" % n, d.encode(), False, "a truncated input must be rejected")
         pl = plus_first_int(s)
         if pl is not None:
-            expect("sample %s / plus-sign" % n, pl.encode(), False, "a plus sign must be rejected (use speclib.Reader.read_int)")
-        expect("sample %s / blank-first-line" % n, ("\n" + s).encode(), False, "a leading blank line must be rejected (use speclib.Reader)")
+            expect("sample %s / plus-sign" % n, pl.encode(), False, "a plus sign must be rejected")
+        expect("sample %s / blank-first-line" % n, ("\n" + s).encode(), False, "a leading blank line must be rejected")
         c = lone_cr(s)
         if c is not None:
-            expect("sample %s / lone-cr" % n, c.encode(), False, "a lone CR must be rejected (use speclib.Reader)")
-    if os.path.isdir("reject"):
-        for f in sorted(os.listdir("reject")):
-            with open(os.path.join("reject", f), "rb") as fh:
-                expect("reject/" + f, fh.read(), False, "the author's solution crashed on this input of the previous spec, so it breaks a promise of the statement")
+            expect("sample %s / lone-cr" % n, c.encode(), False, "a lone CR must be rejected")
 
     for profile in profiles:
         seen = set()
         for seed in range(SEEDS):
             name = "profile %s seed %d" % (profile, seed)
-            t0 = time.time()
             try:
-                g = subprocess.run([PY, SPEC, "gen", str(seed), profile], capture_output=True, timeout=GEN_TIMEOUT)
+                g = subprocess.run([os.path.abspath(BINARY), "gen", str(seed), profile],
+                                   capture_output=True, timeout=GEN_TIMEOUT)
             except subprocess.TimeoutExpired:
                 report(False, name + " / generate", "slower than %.1f s" % GEN_TIMEOUT)
                 break
@@ -233,26 +219,36 @@ def main():
                 report(False, name + " / generate", "exit %d %s" % (g.returncode, err[-1] if err else "no output"))
                 break
             data = g.stdout
+            try:
+                repeat = subprocess.run([os.path.abspath(BINARY), "gen", str(seed), profile],
+                                        capture_output=True, timeout=GEN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                report(False, name + " / determinism", "repeat generation timed out")
+                break
+            if repeat.returncode != 0 or repeat.stdout != data:
+                report(False, name + " / determinism", "identical seed/profile produced different bytes")
+                break
             if len(data) > MAX_BYTES:
                 report(False, name + " / size", "%d bytes, cap %d" % (len(data), MAX_BYTES))
                 break
-            code, reason, crashed = run_validate(data)
-            if code != 0 or crashed:
+            code, reason = run_validate(data)
+            if code != 0:
                 report(False, name + " / validate", "the spec rejects its own output: %s" % reason)
                 break
             try:
-                t1 = time.time()
-                r = subprocess.run(["./correct.sh"], input=data, capture_output=True, timeout=TL_MS / 1000.0 * 2 + 2)
-                ms = int((time.time() - t1) * 1000)
+                t0 = time.time()
+                r = subprocess.run(["./correct.sh"], input=data, capture_output=True,
+                                   timeout=TL_MS / 1000.0 * 2 + 2)
+                ms = int((time.time() - t0) * 1000)
             except subprocess.TimeoutExpired:
-                report(False, name + " / reference", "the author's solution did not finish in %d ms: scale this profile down" % (TL_MS * 2 + 2000))
+                report(False, name + " / reference", "reference timeout: scale this profile down")
                 break
             if r.returncode != 0:
                 err = r.stderr.decode(errors="replace").strip().splitlines()
-                report(False, name + " / reference", "the author's solution crashed (exit %d: %s): the input breaks a promise of the statement that validate does not check" % (r.returncode, err[-1] if err else ""))
+                report(False, name + " / reference", "reference exit %d: %s" % (r.returncode, err[-1] if err else ""))
                 break
             if ms > TL_MS:
-                report(False, name + " / reference", "the author's solution took %d ms wall, kill threshold %d ms: scale this profile down" % (ms, TL_MS))
+                report(False, name + " / reference", "reference took %d ms: scale down" % ms)
                 break
             seen.add(hashlib.sha256(data).hexdigest())
             report(True, name, "%d bytes, reference OK in %d ms" % (len(data), ms))

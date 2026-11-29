@@ -6,9 +6,9 @@
 // by hand inside its turns; this package takes that work over, and the attack
 // prompt tells the model what was already covered.
 //
-// A reference failure on a generated input is a bug of the spec, not of the
-// reference: the fuzzer records it, skips the profile and sends the spec back
-// to synthesis with the input as the failing case, a bounded number of times.
+// A generator execution failure, generated input rejected by ValidatorIO, or
+// reference failure is a spec diagnosis case: the fuzzer records the exact
+// failure and current bytes, skips the profile and invokes bounded resynthesis.
 package fuzz
 
 import (
@@ -192,6 +192,28 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 	f.logf("[fuzz %d] start: profiles %s, up to %d inputs, head start %s", t.ID, strings.Join(profiles, ">"), maxInputs, head)
 	exhausted := map[string]bool{}
 	dupStreak := map[string]int{}
+	// repair gives every spec-originated failure the same bounded feedback
+	// path: generation errors, validation disagreement and reference failures.
+	repair := func(profile string, failure spec.Failure) bool {
+		exhausted[profile] = true
+		if f.Resynth == nil || st.resynths >= maxResynth {
+			return false
+		}
+		newPath, ok := f.resynth(ctx, t, st, specPath, failure)
+		if !ok {
+			return false
+		}
+		specPath = newPath
+		if ps, err := f.loadProfiles(ctx, specPath); err == nil {
+			profiles = ps
+			st.mu.Lock()
+			st.profiles = ps
+			st.mu.Unlock()
+		}
+		exhausted = map[string]bool{}
+		dupStreak = map[string]int{}
+		return true
+	}
 	produced := 0
 	for seed := 0; produced < maxInputs && ctx.Err() == nil; seed++ {
 		progress := false
@@ -211,8 +233,20 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 				if ctx.Err() != nil {
 					return
 				}
+				failure := spec.Failure{
+					Source: "fuzz", Case: fmt.Sprintf("profile %s seed %d / generate", profile, seed),
+					Want: "GeneratorIO emits one timely, bounded input through spec(IO&)",
+					Got:  err.Error(), Profile: profile, Seed: seed,
+				}
+				f.Spec.RecordFailure(t.ID, failure)
 				f.skip(st, t, profile, "generate failed: "+err.Error())
-				exhausted[profile] = true
+				if repair(profile, failure) {
+					// A successful replacement counts as progress even though
+					// the failed generation produced no bytes. Start the next
+					// bounded seed round with the new spec immediately.
+					progress = true
+					break
+				}
 				continue
 			}
 			progress = true
@@ -248,27 +282,11 @@ func (f *Fuzzer) Run(ctx context.Context, t model.Task, ready chan<- struct{}) {
 			}
 			dupStreak[profile] = 0
 
-			outcome, reason := f.gateAll(ctx, t, st, profile, seed, inPath, raw, targets)
-			switch outcome {
-			case outcomeSpecBug:
-				exhausted[profile] = true
-				if f.Resynth == nil || st.resynths >= maxResynth {
-					continue
+			outcome, failure := f.gateAll(ctx, t, st, profile, seed, inPath, raw, targets)
+			if outcome == outcomeSpecBug || outcome == outcomeInvalid {
+				if repair(profile, failure) {
+					break
 				}
-				newPath, ok := f.resynth(ctx, t, st, specPath, profile, seed, raw, reason)
-				if ok {
-					specPath = newPath
-					if ps, err := f.loadProfiles(ctx, specPath); err == nil {
-						profiles = ps
-						st.mu.Lock()
-						st.profiles = ps
-						st.mu.Unlock()
-					}
-					exhausted = map[string]bool{}
-					dupStreak = map[string]int{}
-				}
-			case outcomeInvalid:
-				exhausted[profile] = true
 			}
 		}
 		if !progress {
@@ -284,25 +302,25 @@ const (
 	outcomeOK outcome = iota
 	// outcomeSpecBug: the reference failed on the input.
 	outcomeSpecBug
-	// outcomeInvalid: the spec's own validate, or the byte rules, rejected
-	// the generated input.
+	// outcomeInvalid: ValidatorIO rejected the generated input or failed to
+	// execute; both need spec diagnosis and neither is blindly resubmitted.
 	outcomeInvalid
 )
 
 // gateAll pushes one input through the gate for every claimed target and
 // records what happened. The first gate result decides whether the input
 // itself was sound; the reference verdict is the same for every target.
-func (f *Fuzzer) gateAll(ctx context.Context, t model.Task, st *Status, profile string, seed int, inPath string, raw []byte, targets []model.Solution) (outcome, string) {
+func (f *Fuzzer) gateAll(ctx context.Context, t model.Task, st *Status, profile string, seed int, inPath string, raw []byte, targets []model.Solution) (outcome, spec.Failure) {
 	gateDir := filepath.Join(filepath.Dir(inPath), "gate")
 	_ = os.MkdirAll(gateDir, 0o755)
 	counted := false
 	for _, target := range targets {
 		if ctx.Err() != nil {
-			return outcomeOK, ""
+			return outcomeOK, spec.Failure{}
 		}
 		if f.Sched != nil {
 			if err := f.Sched.Acquire(ctx, sched.Fuzz); err != nil {
-				return outcomeOK, ""
+				return outcomeOK, spec.Failure{}
 			}
 		}
 		if err := f.Gate.Runner.Prepare(ctx, target); err != nil {
@@ -320,31 +338,37 @@ func (f *Fuzzer) gateAll(ctx context.Context, t model.Task, st *Status, profile 
 			continue
 		}
 		ev := ver.Candidate.Evidence
+		if ver.Kind == verify.RejectAlreadyProven || ver.Kind == verify.RejectTargetExecution {
+			// Server progress and target compilation/execution failures say
+			// nothing about the task spec, even when RefVerdict is empty.
+			continue
+		}
 		if !counted {
 			counted = true
-			switch {
-			case ev.RefVerdict == model.VerdictCE || ev.RefVerdict == model.VerdictError:
+			switch ver.Kind {
+			case verify.RejectReferenceExecution:
 				f.logf("[fuzz %d] reference could not run: %s", t.ID, ver.Reason)
-				return outcomeOK, ""
-			case ev.RefVerdict != "" && ev.RefVerdict != model.VerdictOK:
+				return outcomeOK, spec.Failure{}
+			case verify.RejectReferenceFailure:
 				st.mu.Lock()
 				st.refFail[profile]++
 				st.mu.Unlock()
 				f.logf("[fuzz %d] SPEC BUG: reference %s on %s seed %d (%d bytes): %s", t.ID, ev.RefVerdict, profile, seed, len(raw), ver.Reason)
 				got := "reference " + string(ev.RefVerdict) + ": " + ver.Reason
-				f.Spec.RecordFailure(t.ID, spec.Failure{Source: "fuzz", Case: fmt.Sprintf("profile %s seed %d / reference", profile, seed), Want: "the author's solution runs OK within the limits on every generated input", Got: got, Profile: profile, Seed: seed, Input: string(raw)})
-				return outcomeSpecBug, got
-			case ev.RefVerdict == "":
-				// Rejected before the reference ran: by the byte rules or by
-				// the spec's own validate. Either way the generator and the
-				// validator disagree.
+				failure := spec.Failure{Source: "fuzz", Case: fmt.Sprintf("profile %s seed %d / reference", profile, seed), Want: "the author's solution runs OK within the limits on every generated input; diagnose generation and profile sizing", Got: got, Profile: profile, Seed: seed, Input: string(raw)}
+				f.Spec.RecordFailure(t.ID, failure)
+				return outcomeSpecBug, failure
+			case verify.RejectInputSize, verify.RejectInputBytes, verify.RejectValidation, verify.RejectSpecExecution:
 				f.skip(st, t, profile, "generated input rejected: "+ver.Reason)
-				f.Spec.RecordFailure(t.ID, spec.Failure{Source: "fuzz", Case: fmt.Sprintf("profile %s seed %d / validate", profile, seed), Want: "every generated input passes validate and the judge's byte rules", Got: ver.Reason, Profile: profile, Seed: seed, Input: string(raw)})
-				return outcomeInvalid, ver.Reason
+				failure := spec.Failure{Source: "fuzz", Case: fmt.Sprintf("profile %s seed %d / validate", profile, seed), Want: "every generated input passes task size rules, ValidatorIO and judge byte rules, or the spec is diagnosed if execution failed", Got: ver.Reason, Profile: profile, Seed: seed, Input: string(raw)}
+				f.Spec.RecordFailure(t.ID, failure)
+				return outcomeInvalid, failure
 			default:
-				st.mu.Lock()
-				st.tried[profile]++
-				st.mu.Unlock()
+				if ev.RefVerdict == model.VerdictOK {
+					st.mu.Lock()
+					st.tried[profile]++
+					st.mu.Unlock()
+				}
 			}
 		}
 		if ver.Accepted {
@@ -376,24 +400,18 @@ func (f *Fuzzer) gateAll(ctx context.Context, t model.Task, st *Status, profile 
 			st.mu.Unlock()
 		}
 	}
-	return outcomeOK, ""
+	return outcomeOK, spec.Failure{}
 }
 
 // resynth sends the spec back to synthesis with the failing input. It
 // returns the new spec path when a new one was installed.
-func (f *Fuzzer) resynth(ctx context.Context, t model.Task, st *Status, specPath, profile string, seed int, raw []byte, reason string) (string, bool) {
+func (f *Fuzzer) resynth(ctx context.Context, t model.Task, st *Status, specPath string, failure spec.Failure) (string, bool) {
 	st.mu.Lock()
 	st.resynths++
 	n := st.resynths
 	st.mu.Unlock()
-	fail := spec.Failure{
-		Case:    fmt.Sprintf("profile %s seed %d / reference", profile, seed),
-		Want:    "the author's solution runs OK within the limits on every generated input",
-		Got:     reason,
-		Profile: profile, Seed: seed, Input: string(raw),
-	}
-	f.logf("[fuzz %d] re-synthesising the spec (%d of max) after the reference failed on %s seed %d", t.ID, n, profile, seed)
-	newPath, err := f.Resynth(ctx, t, fail)
+	f.logf("[fuzz %d] re-synthesising the spec (%d of max) after %s: %s", t.ID, n, failure.Case, failure.Got)
+	newPath, err := f.Resynth(ctx, t, failure)
 	if err != nil {
 		f.logf("[fuzz %d] re-synthesis failed, keeping the old spec: %v", t.ID, err)
 		return specPath, false

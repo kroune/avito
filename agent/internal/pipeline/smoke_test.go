@@ -11,6 +11,7 @@ import (
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
+	"hackagent/internal/spec"
 	"hackagent/internal/store"
 	"hackagent/internal/verify"
 )
@@ -51,9 +52,15 @@ func TestSmokeAgainstRealModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	local := runner.NewLocal(filepath.Join(dir, "build"), os.TempDir())
+	specs := &spec.Synth{LLM: client, Runner: local, Dir: filepath.Join(dir, "specs")}
+	if _, err := specs.Ensure(context.Background(), task); err != nil {
+		t.Fatalf("mandatory C++ spec: %v", err)
+	}
 	opts := &Options{
-		WorkDir:       filepath.Join(dir, "work"),
-		Gate:          &verify.Gate{Runner: local, MinMargin: 1.4},
+		WorkDir: filepath.Join(dir, "work"),
+		Gate: &verify.Gate{Runner: local, MinMargin: 1.4,
+			ValidatorFor: specs.Cached, Validate: spec.Validate},
+		SpecFor:       specs.Cached,
 		Store:         st,
 		LLM:           client,
 		MaxSeeds:      3,

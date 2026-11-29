@@ -55,7 +55,7 @@ func fuzzSection(fz *FuzzStatus) string {
 	if fz.Running {
 		state = "is still running in the background"
 	}
-	fmt.Fprintf(&b, "A harness-side fuzzer %s on this task. It draws inputs from the task spec's generator (spec.py in your directory, profiles below), validates them and runs them through the same gate as your inputs, against every wrong solution of the task. So far it produced %d valid inputs; this target answered exactly like the reference on %d of them", state, tried, survived)
+	fmt.Fprintf(&b, "A harness-side fuzzer %s on this task. It draws inputs from the task's one C++ spec (./spec and spec.cpp in your directory, profiles below), validates them and runs them through the same gate as your inputs, against every wrong solution of the task. So far it produced %d valid inputs; this target answered exactly like the reference on %d of them", state, tried, survived)
 	if fz.TaskProofs > 0 {
 		fmt.Fprintf(&b, "; it proved %d other solution(s) of this task", fz.TaskProofs)
 	}

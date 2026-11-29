@@ -33,7 +33,7 @@ These files already exist and are the only trustworthy ones:
 - correct.EXT and target.EXT: their sources, EXT is py or cpp, both quoted in full in the task message; never read them back.
 - statement.md, samples/: byte-identical to the task message; never read them back.
 
-- spec.py and speclib.py, when present: the task spec, a validator and generator for this problem's input format. python3 spec.py validate case.txt tells you, with the reason, whether a file satisfies the statement and the judge's byte rules before you spend a round on it. Your own generator may import speclib and use speclib.Gen(seed) for a seeded random source and canonical writers (g.line(...), g.bytes()), or build on python3 spec.py gen SEED PROFILE (profiles: python3 spec.py profiles). A harness-side fuzzer is already driving those profiles against this target; the task message reports its status.
+- spec and spec.cpp, when present: the task's one bidirectional C++ spec and its standalone executable. ./spec validate case.txt tells you, with the reason, whether a file satisfies the statement and judge byte rules before you spend a round on it (0 valid, 1 invalid, 2 spec/harness error). ./spec gen SEED PROFILE draws from the same spec(IO&) body; ./spec profiles lists the profiles. Your own attack generator is still a standard-library Python program, but must not import or recreate a second input-format library. A harness-side fuzzer already drives these profiles against this target; the task message reports its status.
 
 Typical check: ./correct.sh < case.txt; ./target.sh < case.txt. There is no timeout(1) binary on this machine; keep inputs small while exploring, and measure a timeout candidate with: time ./target.sh < big.txt
 

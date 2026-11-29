@@ -1,5 +1,3 @@
-//go:build ignore
-
 // baseline is the "one request to the model" reference point required by the
 // contest rubric. For every pair it asks the model once for a countertest and
 // pushes the answer through the same gate as the full system, so the two numbers
@@ -24,6 +22,7 @@ import (
 	"hackagent/internal/llm"
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
+	"hackagent/internal/spec"
 	"hackagent/internal/store"
 	"hackagent/internal/verify"
 )
@@ -63,7 +62,9 @@ func main() {
 	}
 	local := runner.NewLocal(filepath.Join(*dir, "build"), os.TempDir())
 	synth := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
-	gate := &verify.Gate{Runner: local, MinMargin: 1.4, CheckerFor: synth.Cached}
+	specs := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
+	gate := &verify.Gate{Runner: local, MinMargin: 1.4, CheckerFor: synth.Cached,
+		ValidatorFor: specs.Cached, Validate: spec.Validate}
 
 	sel := map[int]bool{}
 	for _, p := range strings.Split(*taskIDs, ",") {

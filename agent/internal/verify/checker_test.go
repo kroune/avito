@@ -57,7 +57,7 @@ func TestGateUsesCheckerForMultiAnswer(t *testing.T) {
 				"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 				"1-1":       {Verdict: model.VerdictOK, Stdout: tc.got},
 			}}
-			g := &Gate{Runner: f, CheckerFor: func(model.Task) string { return tc.checker }}
+			g := withSpec(&Gate{Runner: f, CheckerFor: func(model.Task) string { return tc.checker }})
 			task := testTask(model.AnswerMulti)
 			res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 			if err != nil {
@@ -93,7 +93,7 @@ func TestGateCheckerNotUsedForUniqueAnswers(t *testing.T) {
 		"1-correct": {Verdict: model.VerdictOK, Stdout: "1"},
 		"1-1":       {Verdict: model.VerdictOK, Stdout: "7"},
 	}}
-	g := &Gate{Runner: f, CheckerFor: func(model.Task) string { called = true; return "/nonexistent.py" }}
+	g := withSpec(&Gate{Runner: f, CheckerFor: func(model.Task) string { called = true; return "/nonexistent.py" }})
 	task := testTask(model.AnswerUnique)
 	res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 	if err != nil {
@@ -116,8 +116,8 @@ func TestGateDistrustsCheckerAfterSelfCheckFailure(t *testing.T) {
 		"1-1":       {Verdict: model.VerdictOK, Stdout: "7"},
 	}}
 	var reported []string
-	g := &Gate{Runner: f, CheckerFor: func(model.Task) string { return always },
-		OnCheckerFailure: func(t model.Task, input, reason string) { reported = append(reported, reason) }}
+	g := withSpec(&Gate{Runner: f, CheckerFor: func(model.Task) string { return always },
+		OnCheckerFailure: func(t model.Task, input, reason string) { reported = append(reported, reason) }})
 	task := testTask(model.AnswerMulti)
 	res, err := g.Check(context.Background(), task, task.Wrong[0], in, "gen_families", dir)
 	if err != nil || res.Accepted {

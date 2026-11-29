@@ -23,7 +23,6 @@ import (
 	"hackagent/internal/model"
 	"hackagent/internal/runner"
 	"hackagent/internal/spec"
-	"hackagent/internal/validator"
 )
 
 type entry struct {
@@ -68,24 +67,13 @@ func main() {
 	local := runner.NewLocal(filepath.Join(*dir, "build"), filepath.Join(*dir, "tmp"))
 	os.MkdirAll(filepath.Join(*dir, "tmp"), 0o755)
 	specs := &spec.Synth{Runner: local, Dir: filepath.Join(*dir, "specs")}
-	plain := &validator.Synth{Runner: local, Dir: filepath.Join(*dir, "validators")}
 	checkers := &checker.Synth{Runner: local, Dir: filepath.Join(*dir, "checkers")}
 	j := &judge.Judge{
-		Tasks:  tasks,
-		Runner: local,
-		ValidatorFor: func(t model.Task) string {
-			if p := specs.Cached(t); p != "" {
-				return p
-			}
-			return plain.Cached(t)
-		},
-		Validate: func(ctx context.Context, path, input string) (bool, string, error) {
-			if filepath.Dir(path) == filepath.Clean(specs.Dir) {
-				return spec.Validate(ctx, path, input)
-			}
-			return validator.Run(ctx, path, input)
-		},
-		CheckerFor: checkers.Cached,
+		Tasks:        tasks,
+		Runner:       local,
+		ValidatorFor: specs.Cached,
+		Validate:     spec.Validate,
+		CheckerFor:   checkers.Cached,
 	}
 
 	ctx := context.Background()

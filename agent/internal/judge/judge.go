@@ -63,8 +63,8 @@ type Result struct {
 type Judge struct {
 	Tasks  []model.Task
 	Runner runner.Runner
-	// ValidatorFor returns the stand-in for the hidden validator: the spec
-	// when one exists, else the synthesised validator, else "".
+	// ValidatorFor returns the mandatory compiled C++ task spec. There is no
+	// standalone-validator or unchecked fallback in local judgement.
 	ValidatorFor func(t model.Task) string
 	Validate     func(ctx context.Context, validatorPath, inputPath string) (ok bool, reason string, err error)
 	// CheckerFor returns a validated output checker for multi-answer tasks.
@@ -114,6 +114,11 @@ func (j *Judge) File(ctx context.Context, name string, data []byte) Result {
 }
 
 func (j *Judge) judge(ctx context.Context, t model.Task, target model.Solution, data []byte, res Result) Result {
+	if t.Limits.MaxInputB > 0 && len(data) > t.Limits.MaxInputB {
+		res.Verdict = VerdictInvalid
+		res.Detail = fmt.Sprintf("input is %d bytes, statement limit is %d", len(data), t.Limits.MaxInputB)
+		return res
+	}
 	// The byte rules measured on the real validator come first, exactly as
 	// they bind there: reject hard violations, tolerate CRLF and trailing
 	// whitespace-only lines.
@@ -137,17 +142,27 @@ func (j *Judge) judge(ctx context.Context, t model.Task, target model.Solution, 
 		return res
 	}
 
-	if j.ValidatorFor != nil && j.Validate != nil {
-		if vp := j.ValidatorFor(t); vp != "" {
-			ok, reason, verr := j.Validate(ctx, vp, in)
-			if verr == nil && !ok {
-				res.Verdict = VerdictInvalid
-				res.Detail = "validator: " + reason
-				return res
-			}
-		} else {
-			res.Uncertain = "no local validator for the task"
-		}
+	if j.ValidatorFor == nil || j.Validate == nil {
+		res.Verdict = VerdictInvalid
+		res.Detail = "mandatory C++ task spec is not configured"
+		return res
+	}
+	specPath := j.ValidatorFor(t)
+	if specPath == "" {
+		res.Verdict = VerdictInvalid
+		res.Detail = "no working C++ task spec"
+		return res
+	}
+	ok, reason, verr := j.Validate(ctx, specPath, in)
+	if verr != nil {
+		res.Verdict = VerdictInvalid
+		res.Detail = "spec execution failed closed: " + verr.Error()
+		return res
+	}
+	if !ok {
+		res.Verdict = VerdictInvalid
+		res.Detail = "spec: " + reason
+		return res
 	}
 
 	ref, err := j.Runner.Run(ctx, runner.Spec{Sol: t.Correct, Input: in, Limits: t.Limits})

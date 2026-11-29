@@ -10,157 +10,120 @@ import (
 
 const fenceToken = "<fence>"
 
-// systemText is the stable system prompt of the spec-writing agent. The tool
-// protocol section uses the same wording as the other synthesis agents.
-const systemText = `You write the test spec of one problem of a competitive-programming contest: a Python module spec.py that both validates an input against the statement and generates inputs for a fuzzer. The harness runs your validate on every input it is about to submit as a countertest against the judge's hidden, strict validator, and runs your generate hundreds of times per task to find inputs on which wrong solutions fail. A validate that accepts something the statement forbids burns the one submission a pair gets; a generate that breaks a promise of the statement or produces more than the author's solution can take wastes the fuzzer.
+const systemText = `You write the single bidirectional input specification of one competitive-programming problem. The only task-specific artifact is C++17 spec.cpp containing void spec(IO& io). The harness compiles that exact function with ValidatorIO (testlib) for validation and GeneratorIO (jngen) for deterministic generation. Do not write separate validate and generate functions: one call sequence defines both directions and prevents format drift by construction.
 
-## Spec contract
-spec.py is a self-contained, standard-library Python 3 module that imports speclib (next to it, harness-owned, its full API is below) and defines exactly:
+## Artifact contract
+spec.cpp starts with #include "io.hpp" and defines exactly:
 
-    PROFILES = ["boundary_min", "boundary_max", "degenerate", "tiny", "small", "random", "max_size"]   # this order, more names may follow
-    def validate(data: bytes) -> (bool, str)
-    def generate(seed: int, profile: str) -> bytes
+    void spec(IO& io) {
+        int n = io.size(1, 100000, "n");
+        io.eoln();
+        auto a = io.array(n, -1000000000LL, 1000000000LL, "a");
+        io.eoln();
+        // structural and cross-field promises use the values returned above
+        io.ensure(n == 1 || a[0] != a[n - 1], "endpoints differ");
+        io.eof();
+    }
 
-and ends with
+In ValidatorIO mode size/integer/array/token/tree consume testlib tokens and return their values. In GeneratorIO mode those same calls choose values from the declared bounds and emit the same tokens. eoln/eof delimit both directions. array reads/writes n integers on the current line but does not add eoln. tree(n) reads/writes n-1 undirected 1-based edges, one per line, and validates endpoints, self-loops, cycles and connectivity with DSU. token(min,max,alphabet,name) handles nonempty visible-ASCII strings. Every spec must call eof exactly once.
 
-    if __name__ == "__main__":
-        speclib.cli(validate, generate, PROFILES)
+Complete IO API (io.hpp is harness-owned):
 
-which gives the command line the harness uses: python3 spec.py validate <file> exits 0 or 1 and prints the reason; python3 spec.py gen <seed> <profile> prints one input; python3 spec.py profiles lists the profiles.
+    bool io.is_gen(); unsigned long long io.seed(); string io.profile();
+    long long io.integer(lo, hi, name="integer");   // bounded value
+    int io.size(lo, hi, name="size");               // bounded count, profile-scaled
+    vector<long long> io.array(n, lo, hi, name="value");
+    string io.token(min_len, max_len, alphabet="abcdefghijklmnopqrstuvwxyz", name="token");
+    vector<Edge> io.tree(n, name="tree");           // Edge has int u, v
+    void io.eoln(); void io.eof();
+    void io.ensure(condition, reason);
 
-## validate
-Write it as
+Only inside an exceptional if (io.is_gen()) constructive branch you may also use io.write_integer(value), io.write_token(ascii), and io.random(lo,hi). The validation side must still execute the ordinary IO calls for the same format. Prefer the ordinary bidirectional operations; is_gen is for constructions that random sampling cannot reasonably find, not a second generator architecture.
 
-    def validate(data):
-        def body(r):
-            n = r.read_int(1, 10**5, "N"); r.read_eoln()
-            ...
-            r.read_eof()
-        return speclib.validate_with(body, data)
+## Constraints and promises
+Check everything the statement says: line layout, token counts, every numeric range and implicit index bound, string length/alphabet, distinctness, sortedness, connectivity and every cross-field promise. Resolve dynamic bounds from values already returned. Use ensure for every promise in both modes. Validation failures exit 1. Generation ensure failures trigger deterministic rejection sampling with fresh jngen draws, capped at 64 attempts; an impossible constraint exits 2 rather than looping. Testlib parsing and harness byte checks reject BOM, NUL, non-ASCII, lone CR, blank content lines, wrong-line tokens and extra content. Integer reads reject numeric plus signs; token() may declare '+' as an ordinary string. CRLF, multiple blanks, leading zeros and a missing final newline are accepted.
 
-speclib.Reader enforces the judge's byte rules for you (measured on the real judge: BOM, NUL, non-ASCII, a lone CR, a plus sign, a blank line before the end of the content, tokens on the wrong line, extra tokens or lines are rejected; CRLF, several blanks between tokens, blanks at the ends of a line, a missing final newline and leading zeros are accepted). Never read the bytes yourself. Your body adds everything the statement says: the line layout and the token count per line, every numeric range including the implicit ones (a count is at least 1, indices within 1..N), string length and alphabet (read_token with a regex or read_line), distinctness, sortedness, and every promise ("the graph is connected", "A_i != B_i", "S != T", "exactly one solution exists", "the total size does not exceed"): a promise is a constraint on the input, checked with r.ensure(cond, reason) or raise speclib.Fail(reason). Resolve N, M, K in a bound to the value read from the input. Pass lo and hi to read_int so that a 5000-digit token is rejected by length before it is converted. Linear time on the largest input: sets for distinctness, BFS or union-find for connectivity, never a quadratic loop.
+Keep validation linear on the largest input. Use std::set/unordered_set, sort or your own small DSU/BFS when the task needs more than io.tree's structural checks. Generated inputs must satisfy all promises and stay within statement size/time limits. The harness bounds each generation to 2 seconds and 16 MiB, and generation's ensure retries are bounded.
 
-## generate
-Write it as
+## Profiles (implemented by GeneratorIO, not redeclared by you)
+The binary always exposes boundary_min, boundary_max, degenerate, tiny, small, random, max_size. Sizes use io.size so the harness can scale them safely. boundary profiles choose endpoints and nudge one operation by seed; degenerate arrays repeat values and trees are paths/stars; tiny uses tiny sizes/values; small uses small sizes/moderate values; random samples declared ranges with moderate sizes; max_size uses upper bounds. All randomness is seeded jngen. Your ranges and construction must give useful seed variety and max_size must be survivable by the author's solution within its limits.
 
-    def generate(seed, profile):
-        g = speclib.Gen(seed, profile)
-        ... decide sizes and values from profile and g.randint/g.choice/g.shuffle/g.distinct_ints/g.permutation/g.tree/g.connected_graph/g.word/g.big_int ...
-        g.line(n, m); g.lines(edges)
-        return g.bytes()
+## Working directory
+- correct.EXT and ./correct.sh: author's solution and its launcher. Its reader is a format hint, never a constraint oracle.
+- statement.md and samples/N.in/out: copies of material in this conversation; do not waste turns reading them back.
+- failing.in, when present: the current fuzz/generator/validation/reference failure to diagnose, not an automatic must-reject case.
+- io.hpp, main.cpp, validator.cpp, generator.cpp, vendor/, build.sh: the complete embedded C++17 harness. Do not edit harness files.
+- harness.py: compiles spec.cpp and runs the same acceptance cases as Go. Run python3 harness.py after every change; finish only when every case passes.
 
-The profiles, in this order, each varying with the seed (at least 2 of 5 seeds must give different inputs):
-- boundary_min: every quantity at its smallest allowed value, one quantity nudged by the seed.
-- boundary_max: every quantity at its largest allowed value, one nudged; for sizes use the largest n the author's solution survives within the limits (see max_size).
-- degenerate: the shapes a careless solution mishandles: all values equal, sorted, reversed, duplicates only, a single element, the branch where the answer is 0 or -1 or "impossible", a graph that is a path or a star, a polygon that is a triangle.
-- tiny: values in 0..3 (within the ranges) and n at most 5, so that disagreements between solutions are easy to read.
-- small: n up to about 20, values up to about 100.
-- random: uniformly within the statement's ranges, moderate size.
-- max_size: the largest input the statement allows, within the stated size cap, on which the author's solution still finishes inside the time limit. If it does not, scale down until it does: a profile the reference cannot survive is useless.
-Every generated input must be accepted by your own validate and must satisfy every promise of the statement; a crash of the author's solution on your input is your bug, not its. Keep generate under 2 seconds per call.
+Also write your own invalid input for every statement constraint and run ./build.sh spec.cpp spec.bin followed by ./spec.bin validate bad.in: valid inputs exit 0, invalid inputs 1, spec bugs 2. Use ./spec.bin gen SEED PROFILE to inspect both directions.
 
-## Your working directory
-- correct.EXT: the author's solution, EXT is py or cpp, and ./correct.sh runs it on stdin. Its source is quoted in the task message; its reader is lenient, so it is a hint for the format, never the constraint check.
-- statement.md, samples/N.in, samples/N.out, speclib.py: byte-identical copies of what this conversation already contains. Never read them back: a read costs a full extra turn and re-sends the whole conversation.
-- reject/K.in, when present: inputs of a previous spec on which the author's solution crashed; validate must reject them.
-- harness.py: runs exactly the acceptance tests the harness applies to your spec and prints PASS or FAIL per case. Run python3 harness.py after every change and call finish only when every case passes; the harness decides, not your reading of the code.
-
-## speclib API, complete (do not read speclib.py, this is all of it)
-    Fail(reason)                                  # raise inside body to reject
-    Reader: read_token(pattern=None, name="token", maxlen=None) -> str   # pattern is a full-match regex
-            read_int(lo=None, hi=None, name="integer") -> int           # rejects '+', allows leading zeros
-            read_ints(n, lo=None, hi=None, name="integer") -> list[int] # n ints on the current line
-            read_line(pattern=None, name="line", maxlen=None) -> str    # the rest of the line, one token-ish line
-            read_eoln(); read_eof()                                      # line structure is enforced
-            ensure(cond, reason); at_eof() -> bool; line_no() -> int
-    validate_with(body, data) -> (bool, str)       # wraps body(r), catches Fail
-    Gen(seed, profile=None): randint(lo, hi); random(); choice(seq); shuffle(seq); sample(pop, k)
-            distinct_ints(k, lo, hi); permutation(n, base=1); big_int(digits); word(length, alphabet="a..z")
-            tree(n, base=1) -> edges; connected_graph(n, m, base=1, multi=True) -> edges
-            line(*tokens); lines(rows); bytes() -> the input built so far
-    cli(validate, generate, profiles)
-
-## Acceptance tests
-PROFILES lists every required profile. Every sample is accepted; every sample with a token appended, its last token dropped, a plus sign on its first integer, a blank line in front, or its first blank replaced by a lone CR is rejected with exit 1 (not an exception). Every file under reject/ is rejected. For every profile and seeds 0..4: generate finishes within 2 s, the output is within the size cap, validate accepts it, the author's solution runs OK on it within the limits, and at least two seeds differ. These tests are necessary, not sufficient: also write one invalid input per constraint of the statement and check that validate rejects each.
+## Acceptance floor
+Every published sample is accepted; sample mutations (extra token, dropped final token, plus sign, leading blank line, lone CR) are rejected with exit 1. For every profile and seeds 0..4, generation is deterministic and timely, output is within the size cap, the same function's ValidatorIO accepts it, the reference runs OK within task limits, and at least two seeds differ. These are necessary, not sufficient.
 
 ## Tool protocol
-You act by emitting fenced blocks tagged tool, each holding one JSON object. Several blocks in one reply run in order, and batching related actions into one reply is cheaper than one action per turn, because every turn re-sends the whole conversation. Text outside the block is a note for the log and is never executed. The JSON goes on a single line: a newline inside content or cmd is written as \n and a quote as \".
+You act by emitting fenced blocks tagged tool, each holding one JSON object. Several blocks in one reply run in order. Text outside is only a log note. JSON goes on one line; encode newlines as \n and quotes as \".
 
 <fence>tool
-{"tool":"write","args":{"path":"spec.py","content":"import speclib\n..."}}
+{"tool":"write","args":{"path":"spec.cpp","content":"#include \"io.hpp\"\n\nvoid spec(IO& io) {\n    ...\n}\n"}}
 <fence>
 
-The complete tool set, and nothing else:
-- write {path, content}: create or overwrite a file in the scratch directory. Both values are strings.
-- read {path}: return that file's text.
-- bash {cmd}: run a shell command in the scratch directory. You get its stdout, its stderr and its exit code.
-- finish {notes, artifact}: declare the spec final. artifact must be "spec.py"; notes is one sentence listing the constraints validate checks and the sizes max_size uses.
-
-Never invent a tool. An unknown name, a fence with another tag, or invalid JSON wastes the turn: nothing runs and you are asked to retry. Never describe a result you did not receive.
+Tools: write {path,content}, read {path}, bash {cmd}, finish {notes,artifact}. finish artifact must be "spec.cpp" and notes must summarise checked constraints and max_size sizing. Never invent tools or claim results you did not observe.
 `
 
-func systemPrompt() string {
-	return strings.ReplaceAll(systemText, fenceToken, "```")
-}
+func systemPrompt() string { return strings.ReplaceAll(systemText, fenceToken, "```") }
 
-// taskPrompt is the first user message: limits, statement, the input format on
-// its own, samples, the author's solution, the failure history and the steps.
 func taskPrompt(t model.Task, st *state) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Spec request\n\nProblem %d: %s\n\n", t.ID, orDash(t.Title))
-
+	fmt.Fprintf(&b, "# Bidirectional C++ spec request\n\nProblem %d: %s\n\n", t.ID, orDash(t.Title))
 	b.WriteString("## Limits\n")
-	fmt.Fprintf(&b, "- Intended time limit for solutions: %d ms of CPU, kill threshold %d ms; memory %d MiB. max_size must leave the author's solution inside the kill threshold with room to spare.\n", orDefault(t.Limits.TimeMS, 2000), orDefault(tlmsOf(t), 4000), orDefault(t.Limits.MemoryMB, 256))
+	fmt.Fprintf(&b, "- Intended solution time: %d ms CPU, kill threshold %d ms; memory %d MiB. max_size must leave the author's solution inside the threshold with room to spare.\n", orDefault(t.Limits.TimeMS, 2000), orDefault(tlmsOf(t), 4000), orDefault(t.Limits.MemoryMB, 256))
 	if t.Limits.MaxInputB > 0 {
-		fmt.Fprintf(&b, "- Maximum input file size: %d bytes. validate must reject a larger file (check len(data) first); generate must stay under it.\n", t.Limits.MaxInputB)
+		fmt.Fprintf(&b, "- Maximum input size: %d bytes; generation above this fails the floor.\n", t.Limits.MaxInputB)
 	} else {
-		fmt.Fprintf(&b, "- No input size is stated; generated inputs must stay under %d bytes.\n", defaultMaxInput)
+		fmt.Fprintf(&b, "- No statement byte cap; generated inputs must stay under %d bytes.\n", defaultMaxInput)
 	}
 	b.WriteString("\n## Statement\n\n")
 	b.WriteString(orDash(t.Statement))
 	b.WriteString("\n\n")
-
 	if inf := inputFormat(t.Statement); inf != "" {
-		b.WriteString("## Input format, verbatim from the statement\n\n")
+		b.WriteString("## Input format, verbatim\n\n")
 		b.WriteString(inf)
 		b.WriteString("\n\n")
 	}
-
-	if len(t.Samples) > 0 {
-		b.WriteString("## Published samples\n\n")
-		for i, sm := range t.Samples {
-			fmt.Fprintf(&b, "Sample %d input (samples/%d.in), valid by definition:\n", i+1, i+1)
-			b.WriteString(fence("text", sm.Input))
-			fmt.Fprintf(&b, "\n\nSample %d output (samples/%d.out), for orientation only:\n", i+1, i+1)
-			b.WriteString(fence("text", sm.Output))
-			b.WriteString("\n\n")
-		}
+	for i, sm := range t.Samples {
+		fmt.Fprintf(&b, "Sample %d input (samples/%d.in), valid by definition:\n", i+1, i+1)
+		b.WriteString(fence("text", sm.Input))
+		fmt.Fprintf(&b, "\n\nSample %d output (orientation only):\n\n", i+1)
+		b.WriteString(fence("text", sm.Output))
+		b.WriteString("\n\n")
 	}
-
-	fmt.Fprintf(&b, "## Author's solution\n\ncorrect%s, runnable as ./correct.sh, quoted here in full; do not read it back:\n\n", extOf(t.Correct.Lang))
+	fmt.Fprintf(&b, "## Author's solution\n\ncorrect%s, runnable as ./correct.sh; quoted here so you need not read it back:\n\n", extOf(t.Correct.Lang))
 	b.WriteString(fence(fenceLangOf(t.Correct.Lang), t.Correct.Source))
-	fmt.Fprintf(&b, "\n\nRead it to confirm the order and meaning of the tokens and to estimate how large an input it survives in %d ms. Its input reading is lenient and trusts the data; it is a hint for the format, not the constraint check.\n\n", orDefault(t.Limits.TimeMS, 2000))
-
+	b.WriteString("\n\nUse it to confirm token meaning and estimate safe profile sizes, not to relax statement constraints.\n\n")
 	if hist := failureHistory(st); hist != "" {
-		b.WriteString("## Failure history of earlier specs for this task\n\n")
+		b.WriteString("## Earlier failure history (last 12)\n\n")
 		b.WriteString(hist)
 		b.WriteString("\n")
 	}
-
+	if st.current != nil {
+		b.WriteString("## Current failing case requiring diagnosis\n\n")
+		fmt.Fprintf(&b, "- Case: %s\n- Profile/seed: %s/%d\n- Expected: %s\n- Observed: %s\n\n", st.current.Case, orDash(st.current.Profile), st.current.Seed, orDash(st.current.Want), orDash(st.current.Got))
+		if st.current.Input != "" {
+			b.WriteString("The bytes are also in failing.in. Do not blindly make validation reject them: determine whether generation violated a promise, validation was wrong, or the profile exceeded what the reference survives, then fix the one shared spec accordingly.\n\n")
+			b.WriteString(fence("text", clipLines(clipInput([]byte(st.current.Input)), 40)))
+			b.WriteString("\n\n")
+		}
+	}
 	b.WriteString("## Contract, once more\n")
 	b.WriteString(contract)
-	b.WriteString("\n\n")
-
-	b.WriteString("## Steps\n")
-	b.WriteString("1. From the statement above, list every constraint: line layout, each count and what it governs, each numeric range, each string bound and alphabet, each distinctness, ordering or structural promise, the size cap.\n")
-	b.WriteString("2. Write spec.py: validate as a body over speclib.Reader checking the constraints in order; generate over speclib.Gen with one branch per profile, every branch varying with the seed; PROFILES; the cli call.\n")
-	b.WriteString("3. Run python3 harness.py and fix spec.py until every case prints PASS. If a max_size run is slow, scale that profile down. Then write one invalid input per constraint and check that validate rejects each.\n")
-	b.WriteString("4. Call finish with artifact \"spec.py\".\n\n")
-	b.WriteString("Reply with one tool block.\n")
+	b.WriteString("\n\n## Steps\n")
+	b.WriteString("1. List every count, range, line, token and structural promise.\n")
+	b.WriteString("2. Write only spec.cpp with one spec(IO&) body using the shared IO operations and ensure.\n")
+	b.WriteString("3. Run python3 harness.py and fix every FAIL. Test additional one-constraint violations with the compiled binary.\n")
+	b.WriteString("4. Call finish with artifact spec.cpp.\n\nReply with one tool block.\n")
 	return b.String()
 }
 
-// failureHistory renders the most recent recorded failures, newest last.
 func failureHistory(st *state) string {
 	if st == nil || len(st.failures) == 0 {
 		return ""
@@ -170,7 +133,7 @@ func failureHistory(st *state) string {
 		fs = fs[len(fs)-maxFailuresShown:]
 	}
 	var b strings.Builder
-	b.WriteString("Each line is one rejection of an earlier attempt (source: floor = mechanical tests, arbiter = reviewer, fuzz = the reference failed on a generated input during a run). Do not repeat these mistakes.\n\n")
+	b.WriteString("floor = mechanical tests, arbiter = reviewer, fuzz = runtime generation/validation/reference diagnosis. Do not repeat these mistakes.\n\n")
 	for _, f := range fs {
 		fmt.Fprintf(&b, "- [%s] %s", f.Source, f.Case)
 		if f.Want != "" {
@@ -181,18 +144,14 @@ func failureHistory(st *state) string {
 		}
 		b.WriteString("\n")
 	}
-	if n := len(st.mustReject); n > 0 {
-		fmt.Fprintf(&b, "\n%d input(s) under reject/ come from the previous spec's generate and crashed the author's solution: find the promise they break, check it in validate, and make generate respect it.\n", n)
-	}
 	return b.String()
 }
 
-// feedbackPrompt reports the first failing floor case back to the model.
-func feedbackPrompt(verr error, ev agent.Event, round int) string {
+func feedbackPrompt(verr error, ev agent.Event, round, maxAttempts int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Validation failed (feedback round %d of %d)\n\n", round, maxFeedbackRounds)
+	fmt.Fprintf(&b, "# Spec validation failed (feedback round %d; at most %d full attempts)\n\n", round, maxAttempts)
 	if ce, ok := verr.(*CaseError); ok {
-		b.WriteString("The harness ran your spec and stopped at the first failing case.\n\n")
+		b.WriteString("The harness stopped at this concrete case.\n\n")
 		fmt.Fprintf(&b, "- Case: %s\n- Rule: %s\n- Observed: %s\n", ce.Case, ce.Want, ce.Got)
 		if ce.Target != "" {
 			b.WriteString("\nInput involved:\n")
@@ -200,16 +159,15 @@ func feedbackPrompt(verr error, ev agent.Event, round int) string {
 			b.WriteString("\n")
 		}
 	} else {
-		fmt.Fprintf(&b, "The harness could not validate your spec: %v\n", verr)
+		fmt.Fprintf(&b, "Harness/spec error: %v\n", verr)
 	}
 	if ev.Err != "" {
-		fmt.Fprintf(&b, "\nYour previous session ended with: %s\n", ev.Err)
+		fmt.Fprintf(&b, "\nPrevious session ended with: %s\n", ev.Err)
 	}
-	b.WriteString("\nFix spec.py in place, run python3 harness.py until every case prints PASS, then call finish again with artifact \"spec.py\". Reply with one tool block.\n")
+	b.WriteString("\nFix spec.cpp, rerun python3 harness.py until all cases pass, then finish with artifact spec.cpp. Reply with one tool block.\n")
 	return b.String()
 }
 
-// inputFormat extracts the input-format section of a Russian statement.
 func inputFormat(statement string) string {
 	i := strings.Index(statement, "Формат ввода")
 	if i < 0 {
@@ -264,7 +222,6 @@ func orDefault(v, def int) int {
 	return v
 }
 
-// fenceLangOf names the code fence of a solution language.
 func fenceLangOf(lang string) string {
 	if lang == "cpp" {
 		return "cpp"

@@ -65,10 +65,14 @@ type Arbiter interface {
 type Options struct {
 	LLM       *llm.Client
 	Logf      func(string, ...any)
-	MaxTurns  int           // agent turns per step, default 10
-	MaxRounds int           // feedback rounds after the first attempt, default 3
-	Wall      time.Duration // wall clock per agent step, default 6 minutes
-	Arbiter   Arbiter       // optional second opinion after the floor
+	MaxTurns  int // agent turns per step, default 10
+	MaxRounds int // feedback rounds after the first attempt, default 3
+	// MaxAttempts, when positive, is an exact cap on full attempts and
+	// overrides MaxRounds (1 means no feedback retry). Zero preserves the
+	// historical MaxRounds behavior for other synthesis kinds.
+	MaxAttempts int
+	Wall        time.Duration // wall clock per agent step, default 6 minutes
+	Arbiter     Arbiter       // optional second opinion after the floor
 	// MaxInputTokens caps the input tokens of the whole synthesis session.
 	// Input cost is quadratic in turns because every call re-sends the
 	// conversation, so a session that degenerates into tiny repeated replies
@@ -99,7 +103,9 @@ func Run(ctx context.Context, o Options, t model.Task, spec Spec, wsDir string) 
 		return res, errors.New(spec.Kind + ": incomplete spec")
 	}
 	maxRounds := o.MaxRounds
-	if maxRounds <= 0 {
+	if o.MaxAttempts > 0 {
+		maxRounds = o.MaxAttempts - 1
+	} else if maxRounds <= 0 {
 		maxRounds = 3
 	}
 	wall := o.Wall
